@@ -1,0 +1,86 @@
+using System.Globalization;
+using NLog.Common;
+using NLog.Targets;
+
+namespace Clc.Logging;
+
+// NLog rolls and writes the files. Its native retention wildcard is wider than our filename convention.
+internal sealed class RetainedFileTarget(string directory, string applicationName)
+    : FileTarget("file")
+{
+    private readonly string _prefix = applicationName + "-";
+
+    private int _retentionDays;
+    private int _maxArchives;
+
+    // Include native callback overrides before switching off wildcard cleanup.
+    internal void ApplyRetentionLimits()
+    {
+        _retentionDays = MaxArchiveDays;
+        _maxArchives = MaxArchiveFiles;
+        MaxArchiveDays = 0;
+        MaxArchiveFiles = -1;
+    }
+
+    protected override Stream CreateFileStream(string filePath, int bufferSize)
+    {
+        var stream = base.CreateFileStream(filePath, bufferSize);
+        try
+        {
+            if (Path.GetDirectoryName(filePath) == directory && IsOwned(Path.GetFileName(filePath), out _, out _))
+            {
+                CleanArchives(filePath);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            InternalLogger.Warn(ex, "Could not clean log archives in {0}", directory);
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
+        return stream;
+    }
+
+    private void CleanArchives(string activePath)
+    {
+        var today = DateTime.Today;
+        var archives = new List<(FileInfo File, DateTime Created, DateOnly Date, int Sequence)>();
+        foreach (var file in new DirectoryInfo(directory).EnumerateFiles())
+        {
+            if (file.FullName == activePath || !IsOwned(file.Name, out var date, out var sequence)) { continue; }
+            var created = file.CreationTime;
+            // Some Unix filesystems expose no usable birth time.
+            if (!OperatingSystem.IsWindows() && created.Year < 1980) { created = file.LastWriteTime; }
+            archives.Add((file, created.Date, date, sequence));
+        }
+
+        var count = 0;
+        foreach (var archive in archives.OrderByDescending(a => a.Created)
+                     .ThenByDescending(a => a.Date).ThenByDescending(a => a.Sequence))
+        {
+            count++;
+            var expired = _retentionDays > 0 && (today - archive.Created).Days > _retentionDays;
+            if (!expired && (_maxArchives < 0 || count <= _maxArchives)) { continue; }
+            try { archive.File.Delete(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                InternalLogger.Warn(ex, "Could not delete log archive {0}", archive.File.FullName);
+            }
+        }
+    }
+
+    private bool IsOwned(string name, out DateOnly date, out int sequence)
+    {
+        date = default;
+        sequence = 0;
+        if (!name.StartsWith(_prefix, StringComparison.Ordinal) || !name.EndsWith(".log", StringComparison.Ordinal)) { return false; }
+        var parts = name[_prefix.Length..^4].Split('.');
+        if (!DateOnly.TryParseExact(parts[0], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date)) { return false; }
+        return parts.Length == 1 || (parts.Length == 2 &&
+            int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out sequence) &&
+            sequence > 0 && parts[1] == sequence.ToString("000", CultureInfo.InvariantCulture));
+    }
+}

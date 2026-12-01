@@ -108,6 +108,38 @@ public sealed class ConfigurationAndFailureTests
     }
 
     [TestMethod]
+    public void OverlappingHostsHandOffTheDailyFile()
+    {
+        using var capture = new ErrorCapture();
+        using var fixture = new LoggingFixture();
+        using var firstHost = fixture.Build();
+        fixture.Logging.Logger.LogInformation("first");
+        using var second = ClcLogging.CreateForDirectory(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        var builder = fixture.Builder();
+        builder.AddClcLogging(second);
+        using var secondHost = builder.Build();
+        var logger = secondHost.Services.GetRequiredService<ILogger<ConfigurationAndFailureTests>>();
+
+        if (OperatingSystem.IsWindows())
+        {
+            logger.LogInformation("during overlap");
+            StringAssert.EndsWith(capture.Lines().Single(), " - during overlap");
+        }
+        fixture.Logging.Logger.LogInformation("still first");
+        firstHost.Dispose();
+        fixture.Logging.Dispose();
+        logger.LogInformation("second");
+        secondHost.Dispose();
+        second.Dispose();
+
+        using var exclusive = File.Open(fixture.TodayFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        using var reader = new StreamReader(exclusive);
+        var lines = reader.ReadToEnd().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
+        CollectionAssert.AreEqual(new[] { "first", "still first", "second" }, lines.Select(line => line.Split(" - ").Last()).ToArray());
+        Assert.AreEqual(OperatingSystem.IsWindows() ? 1 : 0, capture.Lines().Length);
+    }
+
+    [TestMethod]
     public void BootstrapAndConstructionFailuresHaveOneUsefulOutputPath()
     {
         using var capture = new ErrorCapture();

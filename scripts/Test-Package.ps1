@@ -138,12 +138,22 @@ try {
                 @($dependencies.libraries.Keys | Where-Object { $_ -like 'Microsoft.AspNetCore.*' }).Count -ne 0) {
                 throw 'Worker must depend only on the base shared framework and Microsoft.Extensions packages.'
             }
-            & $baseHost $assembly $dataDirectory
+            $sampleHost = $baseHost
         }
         else {
             if ('Microsoft.AspNetCore.App' -notin $frameworkNames) { throw 'Web SDK consumer lost its ASP.NET framework reference.' }
-            dotnet $assembly $dataDirectory
+            $sampleHost = 'dotnet'
         }
+        $existingDirectory = Join-Path $run "$kind-existing"
+        $configDirectory = New-Item -ItemType Directory -Path (Join-Path $existingDirectory 'Config') -Force
+        $configPath = Join-Path $configDirectory.FullName 'application.json'
+        [IO.File]::WriteAllText($configPath, '{"marker":"preserve this configuration"}')
+        $originalHash = (Get-FileHash -LiteralPath $configPath).Hash
+        $failure = & $sampleHost $assembly $existingDirectory 2>&1 | Out-String
+        if ($LASTEXITCODE -eq 0 -or !$failure.Contains($configPath) -or (Get-FileHash -LiteralPath $configPath).Hash -ne $originalHash) {
+            throw "$kind did not safely refuse the existing configuration: $failure"
+        }
+        & $sampleHost $assembly $dataDirectory
         if ($LASTEXITCODE -ne 0) { throw "$kind package consumer failed." }
         $logs = @(Get-ChildItem -LiteralPath (Join-Path $dataDirectory 'Logs') -Filter '*.log')
         $expectedFilename = "$kind-data-$(Get-Date -Format yyyy-MM-dd).log"

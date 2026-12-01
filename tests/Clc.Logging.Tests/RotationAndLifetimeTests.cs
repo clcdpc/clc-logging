@@ -37,26 +37,55 @@ public sealed class RotationAndLifetimeTests
     }
 
     [TestMethod]
-    public void RetentionRemovesOldApplicationFilesAndPreservesUnrelatedFiles()
+    [DataRow("records")]
+    [DataRow("rec[0]+.${level}")]
+    public void AgeRetentionRemovesOnlyExpiredConventionalFiles(string app)
     {
-        using var fixture = new LoggingFixture();
-        Directory.CreateDirectory(fixture.Logging.DirectoryPath);
-        var old = Path.Combine(fixture.Logging.DirectoryPath, $"test-app-{DateTime.Today.AddDays(-40):yyyy-MM-dd}.001.log");
-        File.WriteAllText(old, "old archive");
-        File.SetCreationTimeUtc(old, DateTime.UtcNow.AddDays(-40));
-        File.SetLastWriteTimeUtc(old, DateTime.UtcNow.AddDays(-40));
-        var oldDaily = Path.Combine(fixture.Logging.DirectoryPath, $"test-app-{DateTime.Today.AddDays(-41):yyyy-MM-dd}.log");
-        File.WriteAllText(oldDaily, "old daily file");
-        File.SetCreationTimeUtc(oldDaily, DateTime.UtcNow.AddDays(-41));
-        File.SetLastWriteTimeUtc(oldDaily, DateTime.UtcNow.AddDays(-41));
-        var unrelated = Path.Combine(fixture.Logging.DirectoryPath, "other-app-2000-01-01.log");
-        File.WriteAllText(unrelated, "unrelated");
-        File.SetLastWriteTimeUtc(unrelated, DateTime.UtcNow.AddDays(-40));
+        // Unix also permits wildcard characters in the actual filename.
+        if (!OperatingSystem.IsWindows() && app.Contains('[')) { app += "*?"; }
+        using var fixture = new LoggingFixture(applicationName: app);
+        var directory = Directory.CreateDirectory(fixture.Logging.DirectoryPath);
+        var expired = new[] { $"{app}-2000-02-29.log", $"{app}-2000-01-01.001.log", $"{app}-2000-01-01.1000.log" };
+        var unrelated = new[]
+        {
+            $"{app}-notes.log", $"{app}-other-2000-01-01.log", $"{app}s-2000-01-01.log", "other-app-2000-01-01.log",
+            $"{app}-2001-02-29.log", $"{app}-2000-1-01.log", $"{app}-2000-01-01.01.log",
+            $"{app}-2000-01-01.000.log", $"{app}-2000-01-01.0001.log", $"{app}-2000-01-01.001x.log"
+        };
+        foreach (var name in expired.Concat(unrelated).Append(Path.GetFileName(fixture.TodayFile)))
+        {
+            var path = Path.Combine(directory.FullName, name);
+            File.WriteAllText(path, name + Environment.NewLine);
+            File.SetCreationTimeUtc(path, DateTime.UtcNow.AddDays(-40));
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-40));
+        }
+        using (var host = fixture.Build()) { fixture.Logging.Logger.LogInformation("current"); }
+        fixture.Logging.Dispose();
+        foreach (var name in expired) { Assert.IsFalse(File.Exists(Path.Combine(directory.FullName, name)), name); }
+        foreach (var name in unrelated) { Assert.AreEqual(name + Environment.NewLine, File.ReadAllText(Path.Combine(directory.FullName, name))); }
+        var lines = File.ReadAllLines(fixture.TodayFile);
+        Assert.AreEqual(Path.GetFileName(fixture.TodayFile), lines[0]);
+        StringAssert.EndsWith(lines[1], " - current");
+    }
+
+    [TestMethod]
+    public void ArchiveCapCountsOnlyOwnedArchives()
+    {
+        using var fixture = new LoggingFixture(options => options.ConfigureNLog = configuration =>
+        {
+            var target = configuration.FindTargetByName<NLog.Targets.FileTarget>("file")!;
+            Assert.AreEqual(300, target.MaxArchiveFiles);
+            target.MaxArchiveFiles = 2;
+        }, applicationName: "records");
+        var directory = fixture.Logging.DirectoryPath;
+        Directory.CreateDirectory(directory);
+        var archives = new[] { "records-2000-01-01.log", "records-2000-01-02.999.log", "records-2000-01-02.1000.log" };
+        var unrelated = new[] { "records-notes.log", "records-other-2000-01-01.log", "records-2000-13-01.123.log" };
+        foreach (var name in archives.Concat(unrelated)) { File.WriteAllText(Path.Combine(directory, name), name); }
         using var host = fixture.Build();
-        host.Services.GetRequiredService<ILogger<RotationAndLifetimeTests>>().LogInformation("current");
-        Assert.IsFalse(File.Exists(old), "NLog should remove the expired application archive.");
-        Assert.IsFalse(File.Exists(oldDaily), "NLog should remove the expired daily application file.");
-        Assert.AreEqual("unrelated", File.ReadAllText(unrelated));
+        fixture.Logging.Logger.LogInformation("current");
+        Assert.IsFalse(File.Exists(Path.Combine(directory, archives[0])));
+        foreach (var name in archives.Skip(1).Concat(unrelated)) { Assert.AreEqual(name, File.ReadAllText(Path.Combine(directory, name))); }
         Assert.IsTrue(File.Exists(fixture.TodayFile));
     }
 

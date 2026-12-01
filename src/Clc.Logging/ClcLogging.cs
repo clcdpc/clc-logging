@@ -153,9 +153,10 @@ public sealed class ClcLogging : IDisposable
         };
         configuration.AddTarget(stderr);
         Target target = stderr;
+        RetainedFileTarget? file = null;
         if (!bootstrap && options.File.Enabled)
         {
-            var file = new FileTarget("file")
+            file = new RetainedFileTarget(DirectoryPath, ApplicationName)
             {
                 // A literal layout component prevents ${...} in an existing path/name
                 // from being interpreted as an NLog renderer.
@@ -185,6 +186,7 @@ public sealed class ClcLogging : IDisposable
         }
         configuration.AddRule(NLog.LogLevel.Trace, NLog.LogLevel.Fatal, target);
         if (!bootstrap) { options.ConfigureNLog?.Invoke(configuration); }
+        file?.ApplyRetentionLimits();
         _factory.Configuration = configuration;
     }
 

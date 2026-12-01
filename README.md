@@ -51,9 +51,9 @@ C:\ProgramData\clc-my-app\Logs\clc-my-app-2026-11-14.log
 
 The last application-directory segment supplies the identity. Size rollover adds a sequence suffix such as `clc-my-app-2026-11-14.001.log`. Existing directory and filename text is literal, including `${...}`. `ClcLogging.CreateForDirectory(absoluteApplicationDataDirectory)` supports an already resolved directory and appends `Logs`.
 
-Daily and size rollover, retention and archive limits use NLog's file target. Cleanup occurs on writes, with no background retention job. An individual event may exceed the size limit, and the active file may temporarily exist in addition to the archive cap. Unrelated application filenames are retained.
+NLog handles daily and size rollover. When a write opens a file, retention applies the age and archive-count limits only to this application's dated daily files and numbered archives. The active file is excluded from cleanup. An individual event may exceed the size limit.
 
-The package creates `Logs` using existing process permissions. It does not elevate, change ACLs or provision IIS/service identities. Successful conventional writes go to the file. If writing fails, NLog's `FallbackGroupTarget` sends the event to a native stderr `ConsoleTarget`, then retries the file on subsequent writes. Disabled file output goes directly to stderr. File and stderr share the effective layout. Retain stderr in the hosting environment if it should serve as a fallback record; failure of both destinations cannot guarantee persistence.
+The package creates `Logs` using existing process permissions. It does not elevate, change ACLs or provision IIS/service identities. Conventional file logging expects one active writer per application directory. If a write fails, including when an overlapping host holds the daily file open, NLog's `FallbackGroupTarget` sends the event to a native stderr `ConsoleTarget`, then retries the file on subsequent writes. Disabled file output goes directly to stderr. File and stderr share the effective layout. Retain stderr to keep a record of deployment-overlap events.
 
 ## Native customization
 
