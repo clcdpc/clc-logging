@@ -216,7 +216,7 @@ Package verification copies only the installed .NET 10 base runtime and native h
 
 On a tag push, both matrix runners check out the event SHA with full history. Before building, each fetches the named tag and current `master` from `origin`, peels the tag to a commit, and checks that the tag and checkout match the event commit. The commit must be reachable from the fetched `master`, including when it is an older ancestor. A missing ref, failed fetch or mismatch fails the build. Run `bash scripts/test_release_tag.sh` to exercise this check against temporary Git histories.
 
-Publication requires a version-tag push and successful Windows and Linux builds. The publish job downloads the verified Linux package and its SHA-256 sidecar from the same workflow run, checks the checksum, and obtains a short-lived NuGet key through `NuGet/login@v1`. Only this job uses `nuget-production` and receives `id-token: write`. Pull requests and ordinary `master` pushes run CI only.
+Publication requires a push that creates a version tag and successful Windows and Linux builds. The publish job downloads the verified Linux package from the same workflow run and checks its SHA-256 sidecar. Immediately before `NuGet/login@v1`, including on a publish-only retry, it fetches the tag and `master` again and repeats admission against the original event SHA. Only this job uses `nuget-production` and receives `id-token: write`. Pull requests and ordinary `master` pushes run CI only.
 
 ### Administrator checklist
 

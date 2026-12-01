@@ -4,6 +4,10 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/resolve_package_version.sh"
 tag_ref="${1:?Expected the triggering tag ref}"
 event_sha="${2:?Expected the triggering object SHA}"
+if [[ "${RELEASE_TAG_CREATED:-}" != true ]]; then
+  echo "Release admission requires a push that created the tag." >&2
+  exit 1
+fi
 [[ "$tag_ref" == refs/tags/* && "$event_sha" =~ ^[0-9a-f]{40}$ ]] || {
   echo "Expected a full tag ref and a GitHub push SHA." >&2
   exit 1

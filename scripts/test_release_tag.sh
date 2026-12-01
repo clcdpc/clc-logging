@@ -5,6 +5,7 @@ check="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/check_release_tag.sh"
 fixture="$(mktemp -d)"
 trap 'cd / && rm -rf -- "$fixture"' EXIT
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+export RELEASE_TAG_CREATED=true
 origin="$fixture/origin"
 git init -q -b master "$origin"
 git -C "$origin" config user.name 'Release fixture'
@@ -56,11 +57,17 @@ git checkout -q --detach "$ancestor"
 bash "$check" refs/tags/v1.0.0 "$ancestor"
 reject refs/tags/v1.1.0 "$current"  # Checkout differs from push.
 git -C "$origin" tag -f v1.0.0 "$current"
-reject refs/tags/v1.0.0 "$ancestor"  # Both commits are reachable from master.
+reject refs/tags/v1.0.0 "$ancestor"  # Original creation run rechecks before login.
+git checkout -q --detach "$current"
+RELEASE_TAG_CREATED=false reject refs/tags/v1.0.0 "$current"  # Update run matches the new target.
 git -C "$origin" tag -d v1.0.0
+git checkout -q --detach "$ancestor"
 reject refs/tags/v1.0.0 "$ancestor"
 
 git checkout -q --detach "$current"
+bash "$check" refs/tags/v1.1.0 "$current"
+git -C "$origin" branch -f master "$ancestor"
+reject refs/tags/v1.1.0 "$current"  # Tag unchanged, master lost the commit before login.
 git -C "$origin" branch -D master
 reject refs/tags/v1.1.0 "$current"  # origin/master still exists locally.
 git remote set-url origin "$fixture/missing"
