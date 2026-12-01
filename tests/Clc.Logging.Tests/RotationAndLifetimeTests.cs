@@ -20,6 +20,7 @@ public sealed class RotationAndLifetimeTests
         for (var i = 0; i < 30; i++) { logger.LogInformation("Event {Index} {Payload}", i, new string('x', 600)); }
         var files = Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log");
         Assert.AreEqual(cap, files.Length);
+        if (cap == 1) { Assert.AreEqual(fixture.TodayFile, files.Single()); }
         var records = fixture.Messages();
         Assert.IsTrue(records.Length < 30);
         Assert.IsTrue(records.Any(record => record.StartsWith("Event 29 ", StringComparison.Ordinal)));

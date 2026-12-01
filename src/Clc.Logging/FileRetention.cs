@@ -13,6 +13,7 @@ internal sealed class FileRetention(string directory, string applicationName) : 
     private int _maxArchives;
     private FileTarget? _startupReset;
     private bool _deleteOnStartup;
+    private bool _rollDailyInPlace;
 
     public override void OnTargetInitialize(FileTarget target)
     {
@@ -20,6 +21,9 @@ internal sealed class FileRetention(string directory, string applicationName) : 
         _maxArchives = target.MaxArchiveFiles;
         _deleteOnStartup = target.DeleteOldFileOnStartup;
         _startupReset = _deleteOnStartup ? target : null;
+        // With a one-file cap, NLog keeps the daily name across size rollovers.
+        _rollDailyInPlace = _maxArchives == 1 && target.ArchiveFileName is null;
+        if (_rollDailyInPlace) { target.ArchiveFileName = target.FileName; }
         // With startup deletion disabled, NLog's zero-archive mode resets only the exact output path.
         target.DeleteOldFileOnStartup = false;
         target.MaxArchiveDays = 0;
@@ -28,6 +32,7 @@ internal sealed class FileRetention(string directory, string applicationName) : 
 
     public override void OnTargetClose(FileTarget target)
     {
+        if (_rollDailyInPlace) { target.ArchiveFileName = null; }
         target.MaxArchiveDays = _retentionDays;
         target.MaxArchiveFiles = _maxArchives;
         target.DeleteOldFileOnStartup = _deleteOnStartup;
@@ -42,30 +47,32 @@ internal sealed class FileRetention(string directory, string applicationName) : 
             target.MaxArchiveFiles = _maxArchives == 0 ? 0 : -1;
             _startupReset = null;
         }
-        if (Path.GetDirectoryName(filePath) == directory && IsOwned(Path.GetFileName(filePath), out _, out var sequence) && _openFiles.Add(filePath))
+        if (Path.GetDirectoryName(filePath) == directory && IsOwned(Path.GetFileName(filePath), out var date, out var sequence) && _openFiles.Add(filePath))
         {
-            CleanArchives(reset, sequence);
+            CleanArchives(reset, date, sequence);
         }
         return underlyingStream;
     }
 
     public override void OnFileClosed(string filePath) => _openFiles.Remove(filePath);
 
-    private void CleanArchives(bool reset, int activeSequence)
+    private void CleanArchives(bool reset, DateOnly activeDate, int activeSequence)
     {
         var today = DateTime.Today;
+        var sizeRollover = activeSequence > 0;
         var archives = new List<(FileInfo File, DateTime Created, DateOnly Date, int Sequence)>();
         foreach (var file in new DirectoryInfo(directory).EnumerateFiles())
         {
             if (_openFiles.Contains(file.FullName) || !IsOwned(file.Name, out var date, out var sequence)) { continue; }
+            if (_rollDailyInPlace && date == activeDate && sequence > 0) { sizeRollover = true; }
             var created = file.CreationTime;
             // Some Unix filesystems expose no usable birth time.
             if (!OperatingSystem.IsWindows() && created.Year < 1980) { created = file.LastWriteTime; }
             archives.Add((file, created.Date, date, sequence));
         }
 
-        // A size rollover reserves one slot for the new numbered file.
-        var count = activeSequence == 0 ? 0 : 1;
+        // A size rollover reserves one slot for the active file.
+        var count = sizeRollover ? 1 : 0;
         foreach (var archive in archives.OrderByDescending(a => a.Created)
                      .ThenByDescending(a => a.Date).ThenByDescending(a => a.Sequence))
         {
