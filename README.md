@@ -51,9 +51,9 @@ C:\ProgramData\clc-my-app\Logs\clc-my-app-2026-11-14.log
 
 The last application-directory segment supplies the identity. Size rollover adds a sequence suffix such as `clc-my-app-2026-11-14.001.log`. Existing directory and filename text is literal, including `${...}`. `ClcLogging.CreateForDirectory(absoluteApplicationDataDirectory)` supports an already resolved directory and appends `Logs`.
 
-NLog handles daily and size rollover. When a write opens a file, retention applies the age and archive-count limits only to this application's dated daily files and numbered archives. The active file is excluded from cleanup. An individual event may exceed the size limit.
+NLog handles daily and size rollover. When a write opens a file, retention applies the age and archive-count limits only to this application's dated daily files and numbered archives. Open files are protected. A new numbered file counts toward the cap on size rollover. An individual event may exceed the size limit.
 
-The package creates `Logs` using existing process permissions. It does not elevate, change ACLs or provision IIS/service identities. Conventional file logging expects one active writer per application directory. If a write fails, including when an overlapping host holds the daily file open, NLog's `FallbackGroupTarget` sends the event to a native stderr `ConsoleTarget`, then retries the file on subsequent writes. Disabled file output goes directly to stderr. File and stderr share the effective layout. Retain stderr to keep a record of deployment-overlap events.
+The package creates `Logs` using existing process permissions. It does not elevate, change ACLs or provision IIS/service identities. Conventional file logging expects one active writer per application directory. If a write fails, including when an overlapping host holds the daily file open, NLog's `FallbackGroupTarget` sends the event to a native stderr `ConsoleTarget`, then retries the file on subsequent writes. The same fallback applies if NLog would rewrite the directory name, such as a Unix path containing a pipe. Disabled file output goes directly to stderr. File and stderr share the effective layout. Retain stderr to keep a record of deployment-overlap events.
 
 ## Native customization
 

@@ -10,14 +10,16 @@ namespace Clc.Logging.Tests;
 public sealed class RotationAndLifetimeTests
 {
     [TestMethod]
-    public void SizeRolloverPreservesAllEventsAndAppliesFileCap()
+    [DataRow(1)]
+    [DataRow(3)]
+    public void SizeRolloverAppliesFileCap(int cap)
     {
         using var fixture = new LoggingFixture();
-        using var host = fixture.Build(new() { ["Logging:File:MaxFileSizeBytes"] = "1024", ["Logging:File:MaxArchiveFiles"] = "3" });
+        using var host = fixture.Build(new() { ["Logging:File:MaxFileSizeBytes"] = "1024", ["Logging:File:MaxArchiveFiles"] = cap.ToString(System.Globalization.CultureInfo.InvariantCulture) });
         var logger = host.Services.GetRequiredService<ILogger<RotationAndLifetimeTests>>();
         for (var i = 0; i < 30; i++) { logger.LogInformation("Event {Index} {Payload}", i, new string('x', 600)); }
         var files = Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log");
-        Assert.IsTrue(files.Length is >= 2 and <= 4, $"Expected capped rollover files, found {files.Length}.");
+        Assert.AreEqual(cap, files.Length);
         var records = fixture.Messages();
         Assert.IsTrue(records.Length < 30);
         Assert.IsTrue(records.Any(record => record.StartsWith("Event 29 ", StringComparison.Ordinal)));
@@ -66,6 +68,57 @@ public sealed class RotationAndLifetimeTests
         var lines = File.ReadAllLines(fixture.TodayFile);
         Assert.AreEqual(Path.GetFileName(fixture.TodayFile), lines[0]);
         StringAssert.EndsWith(lines[1], " - current");
+    }
+
+    [TestMethod]
+    public void RestartAppendsToAnUnderSizeDailyFile()
+    {
+        using var fixture = new LoggingFixture();
+        Directory.CreateDirectory(fixture.Logging.DirectoryPath);
+        File.WriteAllText(fixture.TodayFile, "previous daily entry\n");
+        var archive = Path.ChangeExtension(fixture.TodayFile, ".001.log");
+        File.WriteAllText(archive, "previous archive");
+        using (var host = fixture.Build()) { fixture.Logging.Logger.LogInformation("after restart"); }
+        fixture.Logging.Dispose();
+        StringAssert.Contains(File.ReadAllText(fixture.TodayFile), "after restart");
+        Assert.AreEqual("previous archive", File.ReadAllText(archive));
+    }
+
+    [TestMethod]
+    public void RetentionPreservesEveryOpenDailyFile()
+    {
+        NLog.Config.LoggingConfiguration? config = null;
+        using var fixture = new LoggingFixture(options => options.ConfigureNLog = configuration =>
+        {
+            config = configuration;
+            configuration.FindTargetByName<NLog.Targets.FileTarget>("file")!.OpenFileCacheSize = 3;
+        });
+        using var host = fixture.Build(new() { ["Logging:File:MaxArchiveFiles"] = "1" });
+        var logger = config!.LogFactory.GetLogger("App");
+        for (var day = 1; day <= 3; day++)
+        {
+            logger.Log(new NLog.LogEventInfo(NLog.LogLevel.Info, "App", $"day {day}") { TimeStamp = new DateTime(2026, 1, day) });
+        }
+        CollectionAssert.AreEquivalent(new[] { "day 1", "day 2", "day 3" }, fixture.Messages());
+    }
+
+    [TestMethod]
+    public void StartupDeletionOnlyResetsOwnedLogs()
+    {
+        using var fixture = new LoggingFixture(options => options.ConfigureNLog = configuration =>
+            configuration.FindTargetByName<NLog.Targets.FileTarget>("file")!.DeleteOldFileOnStartup = true);
+        var directory = Directory.CreateDirectory(fixture.Logging.DirectoryPath);
+        var unrelated = Path.Combine(directory.FullName, "test-app-notes.log");
+        var old = Path.Combine(directory.FullName, "test-app-2000-01-01.log");
+        File.WriteAllText(unrelated, "operator notes");
+        File.WriteAllText(old, "old daily file");
+        File.WriteAllText(fixture.TodayFile, "old active file");
+        using (var host = fixture.Build()) { fixture.Logging.Logger.LogInformation("fresh"); }
+        fixture.Logging.Dispose();
+        Assert.AreEqual("operator notes", File.ReadAllText(unrelated));
+        Assert.IsFalse(File.Exists(old));
+        var line = File.ReadAllLines(fixture.TodayFile).Single();
+        StringAssert.EndsWith(line, " - fresh");
     }
 
     [TestMethod]

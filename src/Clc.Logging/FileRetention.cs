@@ -5,65 +5,73 @@ using NLog.Targets;
 namespace Clc.Logging;
 
 // NLog rolls and writes the files. Its native retention wildcard is wider than our filename convention.
-internal sealed class RetainedFileTarget(string directory, string applicationName)
-    : FileTarget("file")
+internal sealed class FileRetention(string directory, string applicationName) : FileLifecycleHooks
 {
     private readonly string _prefix = applicationName + "-";
-
+    private readonly HashSet<string> _openFiles = new(StringComparer.Ordinal);
     private int _retentionDays;
     private int _maxArchives;
+    private FileTarget? _startupReset;
+    private bool _deleteOnStartup;
 
-    // Include native callback overrides before switching off wildcard cleanup.
-    internal void ApplyRetentionLimits()
+    public override void OnTargetInitialize(FileTarget target)
     {
-        _retentionDays = MaxArchiveDays;
-        _maxArchives = MaxArchiveFiles;
-        MaxArchiveDays = 0;
-        MaxArchiveFiles = -1;
+        _retentionDays = target.MaxArchiveDays;
+        _maxArchives = target.MaxArchiveFiles;
+        _deleteOnStartup = target.DeleteOldFileOnStartup;
+        _startupReset = _deleteOnStartup ? target : null;
+        // With startup deletion disabled, NLog's zero-archive mode resets only the exact output path.
+        target.DeleteOldFileOnStartup = false;
+        target.MaxArchiveDays = 0;
+        target.MaxArchiveFiles = _deleteOnStartup || _maxArchives == 0 ? 0 : -1;
     }
 
-    protected override Stream CreateFileStream(string filePath, int bufferSize)
+    public override void OnTargetClose(FileTarget target)
     {
-        var stream = base.CreateFileStream(filePath, bufferSize);
-        try
-        {
-            if (Path.GetDirectoryName(filePath) == directory && IsOwned(Path.GetFileName(filePath), out _, out _))
-            {
-                CleanArchives(filePath);
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            InternalLogger.Warn(ex, "Could not clean log archives in {0}", directory);
-        }
-        catch
-        {
-            stream.Dispose();
-            throw;
-        }
-        return stream;
+        target.MaxArchiveDays = _retentionDays;
+        target.MaxArchiveFiles = _maxArchives;
+        target.DeleteOldFileOnStartup = _deleteOnStartup;
+        _startupReset = null;
     }
 
-    private void CleanArchives(string activePath)
+    public override Stream OnFileOpened(string filePath, Stream underlyingStream)
+    {
+        var reset = _startupReset is not null;
+        if (_startupReset is { } target)
+        {
+            target.MaxArchiveFiles = _maxArchives == 0 ? 0 : -1;
+            _startupReset = null;
+        }
+        if (Path.GetDirectoryName(filePath) == directory && IsOwned(Path.GetFileName(filePath), out _, out var sequence) && _openFiles.Add(filePath))
+        {
+            CleanArchives(reset, sequence);
+        }
+        return underlyingStream;
+    }
+
+    public override void OnFileClosed(string filePath) => _openFiles.Remove(filePath);
+
+    private void CleanArchives(bool reset, int activeSequence)
     {
         var today = DateTime.Today;
         var archives = new List<(FileInfo File, DateTime Created, DateOnly Date, int Sequence)>();
         foreach (var file in new DirectoryInfo(directory).EnumerateFiles())
         {
-            if (file.FullName == activePath || !IsOwned(file.Name, out var date, out var sequence)) { continue; }
+            if (_openFiles.Contains(file.FullName) || !IsOwned(file.Name, out var date, out var sequence)) { continue; }
             var created = file.CreationTime;
             // Some Unix filesystems expose no usable birth time.
             if (!OperatingSystem.IsWindows() && created.Year < 1980) { created = file.LastWriteTime; }
             archives.Add((file, created.Date, date, sequence));
         }
 
-        var count = 0;
+        // A size rollover reserves one slot for the new numbered file.
+        var count = activeSequence == 0 ? 0 : 1;
         foreach (var archive in archives.OrderByDescending(a => a.Created)
                      .ThenByDescending(a => a.Date).ThenByDescending(a => a.Sequence))
         {
             count++;
             var expired = _retentionDays > 0 && (today - archive.Created).Days > _retentionDays;
-            if (!expired && (_maxArchives < 0 || count <= _maxArchives)) { continue; }
+            if (!reset && !expired && (_maxArchives < 0 || count <= _maxArchives)) { continue; }
             try { archive.File.Delete(); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {

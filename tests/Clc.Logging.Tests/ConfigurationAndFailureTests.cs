@@ -108,6 +108,20 @@ public sealed class ConfigurationAndFailureTests
     }
 
     [TestMethod]
+    public void UnrepresentableLiteralPathFallsBackWithoutWritingToAnotherApplication()
+    {
+        using var capture = new ErrorCapture();
+        using var fixture = new LoggingFixture(applicationName: "records|west");
+        var otherPath = fixture.TodayFile.Replace("records|west", "records_west", StringComparison.Ordinal);
+        Directory.CreateDirectory(Path.GetDirectoryName(otherPath)!);
+        File.WriteAllText(otherPath, "other application's log");
+        using (var host = fixture.Build()) { fixture.Logging.Logger.LogInformation("literal path unavailable"); }
+        fixture.Logging.Dispose();
+        Assert.AreEqual("other application's log", File.ReadAllText(otherPath));
+        StringAssert.EndsWith(capture.Lines().Single(), " - literal path unavailable");
+    }
+
+    [TestMethod]
     public void OverlappingHostsHandOffTheDailyFile()
     {
         using var capture = new ErrorCapture();

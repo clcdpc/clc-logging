@@ -153,17 +153,12 @@ public sealed class ClcLogging : IDisposable
         };
         configuration.AddTarget(stderr);
         Target target = stderr;
-        RetainedFileTarget? file = null;
         if (!bootstrap && options.File.Enabled)
         {
-            file = new RetainedFileTarget(DirectoryPath, ApplicationName)
+            var file = new FileTarget(new FileRetention(DirectoryPath, ApplicationName))
             {
-                // A literal layout component prevents ${...} in an existing path/name
-                // from being interpreted as an NLog renderer.
-                FileName = new CompoundLayout
-                {
-                    Layouts = { Layout.FromLiteral(Path.Combine(DirectoryPath, ApplicationName + "-")), new SimpleLayout("${shortdate}.log") }
-                },
+                Name = "file",
+                FileName = ConventionalFileName(),
                 Layout = layout,
                 Encoding = new System.Text.UTF8Encoding(false),
                 ArchiveAboveSize = options.File.MaxFileSizeBytes,
@@ -186,8 +181,17 @@ public sealed class ClcLogging : IDisposable
         }
         configuration.AddRule(NLog.LogLevel.Trace, NLog.LogLevel.Fatal, target);
         if (!bootstrap) { options.ConfigureNLog?.Invoke(configuration); }
-        file?.ApplyRetentionLimits();
         _factory.Configuration = configuration;
+    }
+
+    private Layout ConventionalFileName()
+    {
+        // NLog rewrites these characters even in literal Unix directory names. An empty rendered path invokes stderr fallback.
+        if (DirectoryPath.AsSpan().ContainsAny("\0\a\b\f\n\r\t\v\"|<>")) { return Layout.FromMethod(_ => string.Empty); }
+        return new CompoundLayout
+        {
+            Layouts = { Layout.FromLiteral(Path.Combine(DirectoryPath, ApplicationName + "-")), new SimpleLayout("${shortdate}.log") }
+        };
     }
 
     public void Dispose()
