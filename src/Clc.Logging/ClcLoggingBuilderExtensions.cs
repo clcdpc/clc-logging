@@ -303,7 +303,7 @@ public static class ClcLoggingBuilderExtensions
 
     private sealed class HostFilterCleanup(HostFilters filters) : IDisposable
     {
-        public void Dispose() => filters.Detach(samplePredicates: true);
+        public void Dispose() => filters.OnContainerDisposing();
     }
 
     private sealed class HostFilters(ClcLogging logging, IOptionsMonitor<LoggerFilterOptions> monitor, bool owned)
@@ -345,6 +345,12 @@ public static class ClcLoggingBuilderExtensions
             {
                 if (!_disposed) { logging.PrepareForHostDisposal(); }
             }
+        }
+
+        public void OnContainerDisposing()
+        {
+            // The outer host freezes explicit policy after all disposers, including IHostLifetime.
+            if (!logging.DefersFilterHandoff) { Detach(samplePredicates: true); }
         }
 
         public void Detach(bool samplePredicates)

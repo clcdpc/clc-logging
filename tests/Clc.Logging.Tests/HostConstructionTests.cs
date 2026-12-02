@@ -274,7 +274,7 @@ public sealed class HostConstructionTests
         builder.Services.AddSingleton(_ => new DisposalAction(() =>
             startup.LogCritical("during service disposal")));
 
-        var host = web ? (IHost)((WebApplicationBuilder)builder).Build() : ((HostApplicationBuilder)builder).Build();
+        var host = BuildHost(builder);
         try
         {
             _ = host.Services.GetRequiredService<DisposalAction>();
@@ -473,6 +473,101 @@ public sealed class HostConstructionTests
         startup.LogCritical("allowed after disposal");
         Assert.IsTrue(File.Exists(fixture.TodayFile));
         CollectionAssert.AreEqual(new[] { "allowed after unrelated reload", "allowed after disposal" }, fixture.Messages());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ExplicitTeardownPolicyFollowsHostLifetimeDisposal(bool web)
+    {
+        var allowed = true;
+        using var fixture = new LoggingFixture(options => options.StartupTeardownPolicy = _ => allowed);
+        IHostApplicationBuilder builder = web ? WebApplication.CreateBuilder() : fixture.Builder();
+        builder.Logging.ClearProviders();
+        var startup = fixture.Logging.Logger;
+        builder.AddClcLogging(fixture.Logging);
+        builder.Logging.AddFilter("Clc.Logging.Startup", _ => false);
+        builder.Services.AddSingleton<IHostLifetime>(_ => new ShutdownLifetime(() =>
+        {
+            allowed = false;
+            startup.LogCritical("blocked during host lifetime disposal");
+        }));
+
+        var host = BuildHost(builder);
+        try
+        {
+            Assert.IsFalse(startup.IsEnabled(LogLevel.Critical));
+        }
+        finally
+        {
+            if (web) { await ((IAsyncDisposable)host).DisposeAsync(); }
+            else { host.Dispose(); }
+        }
+
+        Assert.IsFalse(allowed);
+        // The caller's state can change again after the policy is frozen.
+        allowed = true;
+        startup.LogCritical("blocked after host lifetime disposal");
+        Assert.IsFalse(startup.IsEnabled(LogLevel.Critical));
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+    }
+
+    [TestMethod]
+    public void ReselectedPredicateDoesNotReviveAnAllowanceFromAnOlderPolicy()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var startup = fixture.Logging.Logger;
+        var includeGuard = false;
+        builder.Services.AddSingleton<StartupGate>();
+        builder.AddClcLogging(fixture.Logging);
+        LoggerFilterRule? broadRule = null;
+        builder.Services.AddOptions<LoggerFilterOptions>().Configure<IServiceProvider>((options, provider) =>
+        {
+            broadRule ??= new LoggerFilterRule(null, "Clc.Logging", null,
+                (_, _, _) => provider.GetRequiredService<StartupGate>().Allow);
+            options.Rules.Add(broadRule);
+            if (includeGuard)
+            {
+                options.Rules.Add(new LoggerFilterRule(null, "Clc.Logging.Startup", null, (_, _, _) => false));
+            }
+        });
+        void Reload() => ((IConfigurationRoot)builder.Configuration).Reload();
+        builder.Services.AddSingleton(_ => new DisposalAction(() =>
+        {
+            includeGuard = false;
+            Reload();
+            startup.LogCritical("blocked during disposal");
+        }));
+
+        using (var host = builder.Build())
+        {
+            _ = host.Services.GetRequiredService<DisposalAction>();
+            Assert.IsTrue(startup.IsEnabled(LogLevel.Critical));
+            includeGuard = true;
+            Reload();
+            Assert.IsFalse(startup.IsEnabled(LogLevel.Critical));
+            host.Services.GetRequiredService<StartupGate>().Allow = false;
+        }
+
+        startup.LogCritical("blocked after disposal");
+        Assert.IsFalse(startup.IsEnabled(LogLevel.Critical));
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+    }
+
+    private static IHost BuildHost(IHostApplicationBuilder builder) =>
+        builder is WebApplicationBuilder web ? web.Build() : ((HostApplicationBuilder)builder).Build();
+
+    private sealed class StartupGate
+    {
+        public bool Allow { get; set; } = true;
+    }
+
+    private sealed class ShutdownLifetime(Action action) : IHostLifetime, IDisposable
+    {
+        public Task WaitForStartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public void Dispose() => action();
     }
 
     private static void AddLazyStartupFilter(IServiceCollection services)
