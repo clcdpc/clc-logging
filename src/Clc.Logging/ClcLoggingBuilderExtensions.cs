@@ -117,7 +117,7 @@ public static class ClcLoggingBuilderExtensions
                         if (owned) { logging.ActivateOwned(targets, timeout); }
                     });
                 }
-                if (!owned) { logging.ActivateCaller(targets, timeout, RegistrationFilters(services, overrides)); }
+                if (!owned) { logging.ActivateCaller(targets, options, RegistrationFilters(services, overrides)); }
             }
             catch
             {
@@ -338,7 +338,7 @@ public static class ClcLoggingBuilderExtensions
             }
         }
 
-        // Sample while the root can resolve lazy dependencies. Keep listening for policy changes.
+        // Prepare the fallback while the root can resolve lazy dependencies.
         public void PrepareForDisposal()
         {
             lock (_sync)

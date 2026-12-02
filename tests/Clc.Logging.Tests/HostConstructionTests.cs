@@ -332,6 +332,149 @@ public sealed class HostConstructionTests
         Assert.IsFalse(File.Exists(fixture.TodayFile));
     }
 
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void ExplicitTeardownPolicyCapturesChangesWithoutALogCall(bool originallyAllowed)
+    {
+        var allowed = originallyAllowed;
+        using var fixture = new LoggingFixture(options => options.StartupTeardownPolicy = _ => allowed);
+        var builder = fixture.Builder();
+        var startup = fixture.Logging.Logger;
+        builder.AddClcLogging(fixture.Logging);
+        builder.Logging.AddFilter("Clc.Logging.Startup", _ => allowed);
+        builder.Services.AddSingleton(_ => new DisposalAction(() => allowed = !originallyAllowed));
+
+        using (var host = builder.Build())
+        {
+            _ = host.Services.GetRequiredService<DisposalAction>();
+            Assert.AreEqual(originallyAllowed, startup.IsEnabled(LogLevel.Critical));
+        }
+
+        allowed = originallyAllowed; // Further changes must not reach the detached logger.
+        Assert.AreEqual(!originallyAllowed, startup.IsEnabled(LogLevel.Critical));
+        startup.LogCritical("after disposal");
+        Assert.AreEqual(!originallyAllowed, File.Exists(fixture.TodayFile));
+    }
+
+    [TestMethod]
+    public void ExplicitTeardownPolicyDoesNotConsumeAOneTimeLogAllowance()
+    {
+        var remaining = 1;
+        using var fixture = new LoggingFixture(options =>
+            options.StartupTeardownPolicy = level => level == LogLevel.Critical && Volatile.Read(ref remaining) > 0 ? null : false);
+        var builder = fixture.Builder();
+        var startup = fixture.Logging.Logger;
+        builder.AddClcLogging(fixture.Logging);
+        builder.Logging.AddFilter("Clc.Logging.Startup", level =>
+            level == LogLevel.Critical && Interlocked.Exchange(ref remaining, 0) == 1);
+        builder.Services.AddSingleton(_ => new DisposalAction(() =>
+        {
+            startup.LogCritical("first cleanup event");
+            startup.LogCritical("allowance spent");
+        }));
+
+        using (var host = builder.Build())
+        {
+            _ = host.Services.GetRequiredService<DisposalAction>();
+        }
+
+        startup.LogCritical("still spent after disposal");
+        Assert.IsTrue(File.Exists(fixture.TodayFile));
+        CollectionAssert.AreEqual(new[] { "first cleanup event" }, fixture.Messages());
+    }
+
+    [TestMethod]
+    public void ExplicitTeardownPolicyDeniesAfterDependencyClearsItsState()
+    {
+        DisposablePolicy? policy = null;
+        using var fixture = new LoggingFixture(options =>
+            options.StartupTeardownPolicy = _ => policy?.Disposed == true ? false : null);
+        var builder = fixture.Builder();
+        var startup = fixture.Logging.Logger;
+        builder.AddClcLogging(fixture.Logging);
+        builder.Services.AddSingleton<DisposablePolicy>();
+        builder.Logging.AddFilter((_, category, _) => policy?.Allows(category) ?? false);
+        builder.Services.AddSingleton(_ => new DisposalAction(() =>
+            startup.LogCritical("blocked while disposing")));
+
+        using (var host = builder.Build())
+        {
+            _ = host.Services.GetRequiredService<DisposalAction>();
+            policy = host.Services.GetRequiredService<DisposablePolicy>();
+            Assert.IsFalse(startup.IsEnabled(LogLevel.Critical));
+        }
+
+        Assert.IsTrue(policy.Disposed);
+        startup.LogCritical("blocked after disposal");
+        Assert.AreEqual(0, policy.ReadsAfterDisposal);
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+    }
+
+    [TestMethod]
+    public void ExplicitTeardownPolicyStillHonorsTheSelectedNativeThreshold()
+    {
+        using var fixture = new LoggingFixture(options => options.StartupTeardownPolicy = _ => true);
+        var builder = fixture.Builder();
+        var startup = fixture.Logging.Logger;
+        builder.AddClcLogging(fixture.Logging);
+        builder.Services.Configure<LoggerFilterOptions>(options =>
+            options.Rules.Add(new LoggerFilterRule(null, "Clc.Logging.Startup", LogLevel.Warning, (_, _, _) => false)));
+        builder.Services.AddSingleton(_ => new DisposalAction(() =>
+        {
+            startup.LogInformation("below threshold");
+            startup.LogWarning("allowed during disposal");
+        }));
+
+        using (var host = builder.Build())
+        {
+            _ = host.Services.GetRequiredService<DisposalAction>();
+            Assert.IsFalse(startup.IsEnabled(LogLevel.Warning));
+        }
+
+        startup.LogInformation("still below threshold");
+        startup.LogWarning("allowed after disposal");
+        CollectionAssert.AreEqual(new[] { "allowed during disposal", "allowed after disposal" }, fixture.Messages());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void UnrelatedReloadDuringDisposalRetainsDecisionsForUnchangedRule(bool explicitPolicy)
+    {
+        using var fixture = new LoggingFixture(options =>
+        {
+            if (explicitPolicy) { options.StartupTeardownPolicy = _ => null; }
+        });
+        var builder = fixture.Builder();
+        var startup = fixture.Logging.Logger;
+        builder.AddClcLogging(fixture.Logging);
+        builder.Services.AddSingleton<CriticalOnlyPolicy>();
+        LoggerFilterRule? rule = null;
+        builder.Services.AddOptions<LoggerFilterOptions>().Configure<IServiceProvider>((options, provider) =>
+        {
+            rule ??= new LoggerFilterRule(null, "Clc.Logging.Startup", null,
+                (_, _, level) => provider.GetRequiredService<CriticalOnlyPolicy>().Allows(level));
+            options.Rules.Add(rule);
+        });
+        builder.Services.AddSingleton(_ => new DisposalAction(() =>
+        {
+            builder.Configuration["Unrelated:Enabled"] = "true";
+            ((IConfigurationRoot)builder.Configuration).Reload();
+            startup.LogCritical("allowed after unrelated reload");
+        }));
+
+        using (var host = builder.Build())
+        {
+            _ = host.Services.GetRequiredService<DisposalAction>();
+            Assert.IsTrue(startup.IsEnabled(LogLevel.Critical));
+        }
+
+        startup.LogCritical("allowed after disposal");
+        Assert.IsTrue(File.Exists(fixture.TodayFile));
+        CollectionAssert.AreEqual(new[] { "allowed after unrelated reload", "allowed after disposal" }, fixture.Messages());
+    }
+
     private static void AddLazyStartupFilter(IServiceCollection services)
     {
         services.AddSingleton<CriticalOnlyPolicy>();

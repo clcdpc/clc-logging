@@ -20,6 +20,13 @@ public sealed class ClcLoggingOptions
     /// <summary>Customizes the assembled host configuration before activation; never called during bootstrap.</summary>
     public Action<LoggingConfiguration>? ConfigureNLog { get; set; }
 
+    /// <summary>Optional policy for caller-owned startup predicate rules during standard Worker and Web host disposal.</summary>
+    /// <remarks>Use a side-effect-free callback backed by state that stays valid through disposal.
+    /// Return true or false to decide the selected predicate at that level. Return null to defer to the
+    /// live predicate on a logging call and to its last recorded decision when the host detaches.
+    /// Microsoft category, provider and minimum-level rules still apply.</remarks>
+    public Func<LogLevel, bool?>? StartupTeardownPolicy { get; set; }
+
     private KeyValuePair<string, LogLevel>[] _filterOverrides = [];
 
     internal static ClcLoggingOptions Read(IConfiguration? configuration, Action<ClcLoggingOptions>? configure)
