@@ -1,14 +1,15 @@
 using Clc.Configuration;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using NLog;
 using NLog.Config;
 using NLog.Extensions.Logging;
 using NLog.Layouts;
 using NLog.Targets;
 using NLog.Targets.Wrappers;
+using LogLevel = Microsoft.Extensions.Logging.LogLevel;
 using ILogger = Microsoft.Extensions.Logging.ILogger;
 
 namespace Clc.Logging;
@@ -19,14 +20,17 @@ public sealed class ClcLogging : IDisposable
     private readonly LogFactory _factory = new() { AutoShutdown = false };
     private readonly Action<ClcLoggingOptions>? _configure;
     private readonly ConditionalWeakTable<Exception, object> _reportedExceptions = new();
-    private ILoggerFactory _bootstrap = null!;
+    private readonly object _lifetime = new();
+    private readonly StartupFilters _filters = new();
+    private readonly LoggerFactory _startup;
     private TimeSpan _flushTimeout = TimeSpan.FromSeconds(5);
     private int _disposed;
-    private bool _registered;
+    private int _registered;
 
     public string ApplicationName { get; }
     public string DirectoryPath { get; }
-    public ILogger Logger => _bootstrap.CreateLogger("Clc.Logging.Startup");
+    /// <summary>Logs to this instance's NLog output. Existing references follow registration and host filter reloads.</summary>
+    public ILogger Logger => _startup.CreateLogger("Clc.Logging.Startup");
 
     private ClcLogging(string applicationDataDirectory, Action<ClcLoggingOptions>? configure, bool callerOwned = true)
     {
@@ -34,18 +38,22 @@ public sealed class ClcLogging : IDisposable
         if (string.IsNullOrWhiteSpace(ApplicationName)) { throw new ArgumentException("An application data directory with a name is required.", nameof(applicationDataDirectory)); }
         DirectoryPath = Path.Combine(applicationDataDirectory, "Logs");
         _configure = configure;
+        _startup = new LoggerFactory([], _filters);
+        if (!callerOwned) { return; }
         try
         {
-            // Bootstrap always uses stderr, so settings/retention are authoritative only
-            // after the application's configuration has been loaded.
-            var options = callerOwned ? ClcLoggingOptions.Read(null, configure) : new ClcLoggingOptions();
-            ConfigureTargets(options, bootstrap: true);
-            _bootstrap = CreateLoggerFactory(options);
+            var options = ClcLoggingOptions.Read(null, configure);
+            var filters = new LoggerFilterOptions { MinLevel = LogLevel.Information };
+            options.ApplyOverrides(filters);
+            ClcLoggingOptions.ApplyDefaults(filters);
+            _filters.Update(filters);
+            _factory.Configuration = PrepareTargets(options, bootstrap: true);
+            _startup.AddProvider(CreateProvider());
             _flushTimeout = options.FlushTimeout;
         }
         catch
         {
-            _factory.Dispose();
+            Dispose();
             throw;
         }
     }
@@ -75,7 +83,8 @@ public sealed class ClcLogging : IDisposable
         return new ClcLogging(Path.GetFullPath(applicationDataDirectory), configure);
     }
 
-    /// <summary>Records one caller-owned fatal failure, even if host filters disable logging.</summary>
+    /// <summary>Writes a fatal failure once per exception object through the current NLog targets,
+    /// bypassing Microsoft category, provider, and minimum-level filters, then flushes.</summary>
     public void LogFatal(Exception exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
@@ -102,17 +111,70 @@ public sealed class ClcLogging : IDisposable
         if (Volatile.Read(ref _disposed) == 0) { _factory.Flush(_flushTimeout); }
     }
 
-    internal ClcLoggingOptions Register(IConfiguration configuration)
+    internal void Register(IConfiguration configuration, Action<ClcLoggingOptions, LoggingConfiguration> register)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        if (_registered) { throw new InvalidOperationException("This ClcLogging instance is already registered with a host."); }
-        var options = ClcLoggingOptions.Read(configuration, _configure);
-        ConfigureTargets(options);
-        _bootstrap.Dispose();
-        _bootstrap = CreateLoggerFactory(options, configuration);
-        _flushTimeout = options.FlushTimeout;
-        _registered = true;
-        return options;
+        if (Interlocked.CompareExchange(ref _registered, 1, 0) != 0)
+        {
+            throw new InvalidOperationException("This ClcLogging instance is already registered with a host.");
+        }
+        lock (_lifetime)
+        {
+            try
+            {
+                ObjectDisposedException.ThrowIf(_disposed != 0, this);
+                var options = ClcLoggingOptions.Read(configuration, _configure);
+                register(options, PrepareTargets(options));
+            }
+            catch
+            {
+                Volatile.Write(ref _registered, 0);
+                throw;
+            }
+        }
+    }
+
+    internal void ActivateCaller(LoggingConfiguration configuration, TimeSpan timeout, LoggerFilterOptions filters)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        var bootstrap = _factory.Configuration;
+        var previousFilters = _filters.CurrentValue;
+        try
+        {
+            _filters.Update(filters);
+            _factory.Configuration = configuration;
+            _flushTimeout = timeout;
+        }
+        catch
+        {
+            _filters.Update(previousFilters);
+            if (!ReferenceEquals(_factory.Configuration, bootstrap)) { _factory.Configuration = bootstrap; }
+            throw;
+        }
+    }
+
+    internal ClcLogging ActivateOwned(LoggingConfiguration configuration, TimeSpan timeout)
+    {
+        try
+        {
+            _factory.Configuration = configuration;
+            _startup.AddProvider(CreateProvider());
+            _flushTimeout = timeout;
+            return this;
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    internal void UpdateFilters(LoggerFilterOptions filters)
+    {
+        lock (_lifetime)
+        {
+            if (_disposed == 0) { _filters.Update(filters); }
+        }
     }
 
     internal NLogLoggerProvider CreateProvider() => new(new NLogProviderOptions
@@ -129,17 +191,8 @@ public sealed class ClcLogging : IDisposable
         LoggingConfigurationSectionName = ""
     }, _factory);
 
-    private ILoggerFactory CreateLoggerFactory(ClcLoggingOptions options, IConfiguration? configuration = null) => LoggerFactory.Create(builder =>
+    private LoggingConfiguration PrepareTargets(ClcLoggingOptions options, bool bootstrap = false)
     {
-        if (configuration is not null) { builder.AddConfiguration(configuration.GetSection("Logging")); }
-        builder.Services.Configure<LoggerFilterOptions>(options.ApplyOverrides);
-        builder.Services.PostConfigure<LoggerFilterOptions>(ClcLoggingOptions.ApplyDefaults);
-        builder.AddProvider(CreateProvider());
-    });
-
-    private void ConfigureTargets(ClcLoggingOptions options, bool bootstrap = false)
-    {
-        Flush();
         var configuration = new LoggingConfiguration(_factory);
         var layout = options.Layout ?? new SimpleLayout(
             @"${date:universalTime=false:format=yyyy-MM-dd HH\:mm\:ss.fff zzz} [${level:uppercase=true}] ${logger} - ${message}${onexception:inner=${newline}${exception:format=tostring}}");
@@ -181,7 +234,7 @@ public sealed class ClcLogging : IDisposable
         }
         configuration.AddRule(NLog.LogLevel.Trace, NLog.LogLevel.Fatal, target);
         if (!bootstrap) { options.ConfigureNLog?.Invoke(configuration); }
-        _factory.Configuration = configuration;
+        return configuration;
     }
 
     private Layout ConventionalFileName()
@@ -196,12 +249,36 @@ public sealed class ClcLogging : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) { return; }
-        try { _factory.Flush(_flushTimeout); }
-        finally
+        lock (_lifetime)
         {
-            _bootstrap.Dispose();
-            _factory.Dispose();
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) { return; }
+            try { _factory.Flush(_flushTimeout); }
+            finally
+            {
+                _filters.Update(new LoggerFilterOptions { MinLevel = LogLevel.None });
+                _startup.Dispose();
+                _factory.Dispose();
+            }
+        }
+    }
+
+    // One instance-local LoggerFactory subscribes for its entire lifetime. Its cached
+    // loggers are refreshed by Microsoft's own rule selector on each policy change.
+    private sealed class StartupFilters : IOptionsMonitor<LoggerFilterOptions>
+    {
+        private Action<LoggerFilterOptions, string?>? _refresh;
+        public LoggerFilterOptions CurrentValue { get; private set; } = new();
+        public LoggerFilterOptions Get(string? name) => CurrentValue;
+        public IDisposable? OnChange(Action<LoggerFilterOptions, string?> listener)
+        {
+            _refresh = listener;
+            return null;
+        }
+
+        public void Update(LoggerFilterOptions filters)
+        {
+            _refresh?.Invoke(filters, Options.DefaultName);
+            CurrentValue = filters;
         }
     }
 }

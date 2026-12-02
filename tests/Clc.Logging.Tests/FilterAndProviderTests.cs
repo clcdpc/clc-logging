@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -150,21 +151,21 @@ public sealed class FilterAndProviderTests
     [DataRow("MyApp.*", "MyApp.Component")]
     [DataRow("*MyApp", "Component.MyApp")]
     [DataRow("MyApp.*Service", "MyApp.ComponentService")]
-    public void UnrelatedWildcardsDoNotSuppressConventionalDefaults(string wildcard, string applicationCategory)
+    public void GeneralWildcardsLeaveAllCategoriesToNativeFiltering(string wildcard, string applicationCategory)
     {
         using var fixture = new LoggingFixture();
         using var host = fixture.Build(new() { [$"Logging:LogLevel:{wildcard}"] = "Trace" });
         var factory = host.Services.GetRequiredService<ILoggerFactory>();
         factory.CreateLogger(applicationCategory).LogTrace("application trace");
-        factory.CreateLogger("Microsoft.Component").LogInformation("hidden");
+        factory.CreateLogger("Microsoft.Component").LogInformation("microsoft information");
         factory.CreateLogger("Microsoft.Component").LogWarning("microsoft warning");
         factory.CreateLogger("Microsoft.Hosting.Lifetime").LogDebug("hidden");
         factory.CreateLogger("Microsoft.Hosting.Lifetime").LogInformation("lifetime information");
-        factory.CreateLogger("System.Net.Http.HttpClient").LogInformation("hidden");
+        factory.CreateLogger("System.Net.Http.HttpClient").LogInformation("http information");
         factory.CreateLogger("System.Net.Http.HttpClient").LogWarning("http warning");
         CollectionAssert.AreEquivalent(new[]
         {
-            "application trace", "microsoft warning", "lifetime information", "http warning"
+            "application trace", "microsoft information", "microsoft warning", "lifetime information", "http information", "http warning"
         }, fixture.Messages());
     }
 
@@ -359,6 +360,239 @@ public sealed class FilterAndProviderTests
         if (after) { CollectionAssert.AreEqual(new[] { "explicit collection" }, provider.Messages); }
         else { CollectionAssert.AreEqual(new[] { "explicit collection" }, fixture.Messages()); }
     }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void GeneralWildcardSuppressesHttpClientForBothProviders(bool programmatic)
+    {
+        using var fixture = new LoggingFixture();
+        using var retained = new RecordingProvider();
+        var builder = fixture.Builder();
+        builder.Logging.AddProvider(retained);
+        if (programmatic) { builder.Logging.AddFilter("*Client", LogLevel.None); }
+        else { builder.Configuration["Logging:LogLevel:*Client"] = "None"; }
+        builder.AddClcLogging(fixture.Logging);
+        using var host = builder.Build();
+        var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        var http = factory.CreateLogger("System.Net.Http.HttpClient");
+        Assert.IsFalse(http.IsEnabled(LogLevel.Critical));
+        http.LogError("hidden error");
+        http.LogCritical("hidden critical");
+        factory.CreateLogger("System.Net.Http.Other").LogInformation("visible");
+        CollectionAssert.AreEqual(new[] { "visible" }, retained.Messages);
+        CollectionAssert.AreEqual(retained.Messages, fixture.Messages());
+    }
+
+    [TestMethod]
+    public void ReloadIntroducesChangesAndRemovesGeneralWildcard()
+    {
+        using var fixture = new LoggingFixture();
+        using var retained = new RecordingProvider();
+        var builder = fixture.Builder();
+        builder.Logging.AddProvider(retained);
+        builder.AddClcLogging(fixture.Logging);
+        using var host = builder.Build();
+        var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        var http = factory.CreateLogger("System.Net.Http.HttpClient");
+        var other = factory.CreateLogger("Microsoft.Other");
+
+        void Reload(string? wildcardLevel)
+        {
+            builder.Configuration["Logging:LogLevel:*Client"] = wildcardLevel;
+            ((IConfigurationRoot)builder.Configuration).Reload();
+        }
+
+        Assert.IsFalse(other.IsEnabled(LogLevel.Information));
+        Reload("None");
+        other.LogInformation("wildcard disables defaults");
+        http.LogCritical("hidden");
+        Reload("Debug");
+        http.LogDebug("changed wildcard");
+        Reload(null);
+        other.LogInformation("hidden again");
+        http.LogInformation("hidden by restored http default");
+        http.LogWarning("restored default");
+        CollectionAssert.AreEqual(new[] { "wildcard disables defaults", "changed wildcard", "restored default" }, retained.Messages);
+        CollectionAssert.AreEqual(retained.Messages, fixture.Messages());
+    }
+
+    [TestMethod]
+    [DataRow("Worker")]
+    [DataRow("Web")]
+    [DataRow("NoDefaults")]
+    [DataRow("ExplicitBinding")]
+    public void NativeBindingMatchesPlainHostRuleOrderAndReloadNotifications(string kind)
+    {
+        var plain = Observe(addPackage: false);
+        var package = Observe(addPackage: true);
+        Assert.IsTrue(plain.Notifications > 0);
+        Assert.AreEqual(plain.Notifications, package.Notifications);
+        CollectionAssert.AreEqual(plain.Rules, package.Rules);
+        CollectionAssert.AreEqual(new[] { LogLevel.Error, LogLevel.Debug, LogLevel.Warning }, package.Rules);
+
+        (int Notifications, LogLevel?[] Rules) Observe(bool addPackage)
+        {
+            using var fixture = new LoggingFixture();
+            IHostApplicationBuilder builder = kind switch
+            {
+                "Web" => WebApplication.CreateBuilder(),
+                "Worker" => Host.CreateApplicationBuilder(),
+                _ => fixture.Builder()
+            };
+            builder.Configuration["Logging:LogLevel:Compared"] = "Error";
+            using var foreign = new ConfigurationManager();
+            foreign["Logging:LogLevel:Foreign"] = "Critical";
+            builder.Logging.AddConfiguration(foreign.GetSection("Logging"));
+            if (kind == "ExplicitBinding" || (kind == "NoDefaults" && !addPackage))
+            {
+                builder.Logging.AddConfiguration(builder.Configuration.GetSection("Logging"));
+            }
+            builder.Logging.ClearProviders().AddProvider(new RecordingProvider()).AddFilter("Compared", LogLevel.Debug);
+            if (addPackage) { builder.AddClcLogging(fixture.Logging); }
+            builder.Logging.AddFilter("Compared", LogLevel.Warning);
+            using var host = BuildHost(builder);
+            var monitor = host.Services.GetRequiredService<IOptionsMonitor<LoggerFilterOptions>>();
+            var count = 0;
+            using var subscription = monitor.OnChange(_ => count++);
+            var rules = monitor.CurrentValue.Rules.Where(rule => rule.CategoryName == "Compared").Select(rule => rule.LogLevel).ToArray();
+            var factory = host.Services.GetRequiredService<ILoggerFactory>();
+            Assert.IsFalse(factory.CreateLogger("Foreign").IsEnabled(LogLevel.Error));
+            var cached = factory.CreateLogger("Reloaded");
+            Assert.IsTrue(cached.IsEnabled(LogLevel.Critical));
+            builder.Configuration["Logging:LogLevel:Reloaded"] = "None";
+            ((IConfigurationRoot)builder.Configuration).Reload();
+            Assert.IsFalse(cached.IsEnabled(LogLevel.Critical));
+            return (count, rules);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public void CapturedStartupLoggerFollowsRegistrationHostReloadAndDisposal(bool web, bool disabledAtDisposal)
+    {
+        using var fixture = new LoggingFixture();
+        using var retained = new RecordingProvider();
+        const string key = "Logging:LogLevel:Clc.Logging.Startup";
+        var early = fixture.Logging.Logger;
+        Assert.IsTrue(early.IsEnabled(LogLevel.Information));
+        IHostApplicationBuilder builder = web ? WebApplication.CreateBuilder() : Host.CreateApplicationBuilder();
+        builder.Configuration[key] = "None";
+        builder.Logging.ClearProviders().AddProvider(retained);
+        builder.AddClcLogging(fixture.Logging);
+        AssertDisabled();
+        using (var host = BuildHost(builder))
+        {
+            AssertDisabled();
+            builder.Configuration[key] = "Trace";
+            ((IConfigurationRoot)builder.Configuration).Reload();
+            Assert.IsTrue(early.IsEnabled(LogLevel.Trace));
+            early.LogTrace("enabled by reload");
+            if (disabledAtDisposal)
+            {
+                builder.Configuration[key] = "None";
+                ((IConfigurationRoot)builder.Configuration).Reload();
+            }
+        }
+        if (disabledAtDisposal)
+        {
+            AssertDisabled();
+            fixture.Logging.LogFatal(new Exception("outer fatal handler"));
+            StringAssert.Contains(fixture.Text(), "outer fatal handler");
+        }
+        else
+        {
+            Assert.IsTrue(early.IsEnabled(LogLevel.Trace));
+            early.LogTrace("after host disposal");
+            CollectionAssert.AreEqual(new[] { "enabled by reload", "after host disposal" }, fixture.Messages());
+        }
+        Assert.IsFalse(fixture.Text().Contains("ordinary critical", StringComparison.Ordinal));
+        Assert.AreEqual(0, retained.Messages.Count);
+        fixture.Logging.Dispose();
+        Assert.IsFalse(early.IsEnabled(LogLevel.Critical));
+        early.LogCritical("disposed");
+        Assert.ThrowsExactly<ObjectDisposedException>(() => _ = fixture.Logging.Logger);
+
+        void AssertDisabled()
+        {
+            foreach (var logger in new[] { early, fixture.Logging.Logger })
+            {
+                Assert.IsFalse(logger.IsEnabled(LogLevel.Critical));
+                logger.LogCritical("ordinary critical");
+            }
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public void HostProgrammaticRulesFilterStartupBeforeAndAfterRegistration(bool after, bool providerSpecific)
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var early = fixture.Logging.Logger;
+        void Disable()
+        {
+            if (providerSpecific) { builder.Logging.AddFilter<NLogLoggerProvider>("*Startup", LogLevel.None); }
+            else { builder.Logging.AddFilter("Clc.Logging.Startup", LogLevel.None); }
+        }
+        if (!after) { Disable(); }
+        builder.AddClcLogging(fixture.Logging);
+        Assert.AreEqual(after, early.IsEnabled(LogLevel.Critical));
+        if (after) { Disable(); }
+        using (var host = builder.Build())
+        {
+            Assert.IsFalse(early.IsEnabled(LogLevel.Critical));
+            early.LogCritical("hidden");
+        }
+        Assert.IsFalse(early.IsEnabled(LogLevel.Critical));
+        early.LogCritical("still hidden");
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+    }
+
+    [TestMethod]
+    public void StartupUsesCallbackOverridesThenResolvesServiceDependentHostPolicy()
+    {
+        using var fixture = new LoggingFixture(options => options.LogLevels["Clc.Logging.Startup"] = LogLevel.Debug);
+        var startup = fixture.Logging.Logger;
+        var builder = fixture.Builder(new() { ["Logging:LogLevel:Clc.Logging.Startup"] = "None" });
+        builder.AddClcLogging(fixture.Logging);
+        startup.LogDebug("callback override");
+        builder.Services.AddSingleton(new LoggerFilterRule(null, "Clc.Logging.Startup", LogLevel.Error, null));
+        builder.Services.AddOptions<LoggerFilterOptions>().PostConfigure<LoggerFilterRule>((options, rule) => options.Rules.Add(rule));
+        using (var host = builder.Build())
+        {
+            Assert.IsFalse(startup.IsEnabled(LogLevel.Warning));
+            startup.LogWarning("hidden");
+            startup.LogError("host policy");
+        }
+        startup.LogWarning("still hidden");
+        CollectionAssert.AreEqual(new[] { "callback override", "host policy" }, fixture.Messages());
+    }
+
+    [TestMethod]
+    public void StartupMinimumLevelAndNativeEventDataSurviveHostDisposal()
+    {
+        using var fixture = new LoggingFixture(options => options.Layout = new NLog.Layouts.SimpleLayout(
+            "${message:raw=true}|${event-properties:Count}|${scopeproperty:Request}|${event-properties:EventId}|${event-properties:EventName}|${exception:format=message}"));
+        var startup = fixture.Logging.Logger;
+        using var scope = startup.BeginScope(new Dictionary<string, object?> { ["Request"] = "early" });
+        var builder = fixture.Builder();
+        builder.Logging.SetMinimumLevel(LogLevel.Error);
+        builder.AddClcLogging(fixture.Logging);
+        using (var host = builder.Build()) { Assert.IsFalse(startup.IsEnabled(LogLevel.Warning)); }
+        startup.LogWarning("hidden");
+        startup.LogError(new EventId(7, "Lookup"), new Exception("detail"), "Found {Count}", 3);
+        CollectionAssert.AreEqual(new[] { "Found {Count}|3|early|7|Lookup|detail" }, fixture.Lines());
+    }
+
+    private static IHost BuildHost(IHostApplicationBuilder builder) =>
+        builder is WebApplicationBuilder web ? web.Build() : ((HostApplicationBuilder)builder).Build();
 
     private sealed class RecordingProvider : ILoggerProvider
     {

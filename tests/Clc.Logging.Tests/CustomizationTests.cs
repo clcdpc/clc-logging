@@ -244,6 +244,119 @@ public sealed class CustomizationTests
         }
     }
 
+    [TestMethod]
+    public void OwnedTargetsRemainInactiveAcrossFailedDependencyValidation()
+    {
+        using var fixture = new LoggingFixture();
+        var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        var layout = new SyntheticSafeLayout();
+        for (var i = 0; i < 3; i++)
+        {
+            var builder = fixture.Builder();
+            builder.ConfigureContainer(new DefaultServiceProviderFactory(new ServiceProviderOptions { ValidateOnBuild = true }));
+            builder.AddClcLogging(paths, options => options.Layout = layout);
+            builder.Services.AddSingleton<InvalidService>();
+            var error = Assert.ThrowsExactly<AggregateException>(() => builder.Build());
+            StringAssert.Contains(error.ToString(), nameof(MissingService));
+            Assert.AreEqual(0, layout.Initializations);
+            Assert.AreEqual(0, layout.Closures);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void FailedTargetActivationClosesResourcesAndCallerCanRetry(bool owned)
+    {
+        using var capture = new ErrorCapture();
+        var layout = new SyntheticSafeLayout();
+        var fail = true;
+        void Configure(ClcLoggingOptions options)
+        {
+            options.ConfigureNLog = configuration =>
+            {
+                configuration.FindTargetByName<FileTarget>("file")!.Layout = layout;
+                if (fail)
+                {
+                    configuration.LogFactory.ConfigurationChanged += FailOnActivation;
+                }
+                void FailOnActivation(object? sender, LoggingConfigurationChangedEventArgs args)
+                {
+                    if (args.ActivatedConfiguration != configuration) { return; }
+                    configuration.LogFactory.ConfigurationChanged -= FailOnActivation;
+                    throw new InvalidOperationException("injected activation failure");
+                }
+            };
+        }
+        using var fixture = new LoggingFixture(Configure);
+        var builder = fixture.Builder();
+        var services = builder.Services.ToArray();
+        if (owned)
+        {
+            var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+            builder.AddClcLogging(paths, Configure);
+            Assert.AreEqual(0, layout.Initializations);
+            var error = Assert.ThrowsExactly<InvalidOperationException>(() => builder.Build());
+            Assert.AreEqual("injected activation failure", error.Message);
+        }
+        else
+        {
+            var startup = fixture.Logging.Logger;
+            var error = Assert.ThrowsExactly<InvalidOperationException>(() => builder.AddClcLogging(fixture.Logging));
+            Assert.AreEqual("injected activation failure", error.Message);
+            CollectionAssert.AreEqual(services, builder.Services.ToArray());
+            startup.LogInformation("back on stderr");
+            StringAssert.Contains(capture.ToString(), "back on stderr");
+        }
+        Assert.AreEqual(1, layout.Initializations);
+        Assert.AreEqual(1, layout.Closures);
+        if (!owned)
+        {
+            fail = false;
+            builder.AddClcLogging(fixture.Logging);
+            using (var host = builder.Build())
+            {
+                Assert.AreEqual(1, host.Services.GetServices<ILoggerProvider>().Count());
+                fixture.Logging.Logger.LogInformation("retry succeeded");
+                CollectionAssert.AreEqual(new[] { "safe:retry succeeded" }, fixture.Lines());
+            }
+            fixture.Logging.Dispose();
+            Assert.AreEqual(2, layout.Closures);
+        }
+    }
+
+    [TestMethod]
+    public void ThrowingNativeConfigurationCallbackLeavesBootstrapAndBuilderUsable()
+    {
+        var layout = new SyntheticSafeLayout();
+        using var capture = new ErrorCapture();
+        var fail = true;
+        using var fixture = new LoggingFixture(options => options.ConfigureNLog = configuration =>
+        {
+            configuration.FindTargetByName<FileTarget>("file")!.Layout = layout;
+            if (fail) { throw new InvalidOperationException("injected configuration failure"); }
+        });
+        var startup = fixture.Logging.Logger;
+        var builder = fixture.Builder();
+        var original = builder.Services.ToArray();
+        Assert.ThrowsExactly<InvalidOperationException>(() => builder.AddClcLogging(fixture.Logging));
+        Assert.AreEqual(0, layout.Initializations);
+        CollectionAssert.AreEqual(original, builder.Services.ToArray());
+        startup.LogInformation("bootstrap survived");
+        StringAssert.Contains(capture.ToString(), "bootstrap survived");
+        fail = false;
+        builder.AddClcLogging(fixture.Logging);
+        using var host = builder.Build();
+        startup.LogInformation("configured");
+        CollectionAssert.AreEqual(new[] { "safe:configured" }, fixture.Lines());
+    }
+
+    private sealed class MissingService;
+    private sealed class InvalidService(MissingService missing)
+    {
+        public MissingService Missing { get; } = missing;
+    }
+
     // Test-only consumer policy; Clc.Logging knows nothing about this transformation.
     private sealed class SyntheticSafeLayout : Layout
     {

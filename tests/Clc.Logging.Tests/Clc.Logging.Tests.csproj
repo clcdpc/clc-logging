@@ -4,8 +4,8 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <Compile Include="../../samples/ConfigurationFixture.cs" Link="ConfigurationFixture.cs" />
-    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.0" />
     <ProjectReference Include="../../src/Clc.Logging/Clc.Logging.csproj" />
   </ItemGroup>
 </Project>

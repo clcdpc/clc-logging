@@ -108,9 +108,9 @@ builder.AddClcLogging();
 
 The provider collection remains under application control after registration as well.
 
-Standard Microsoft `Logging:LogLevel` configuration, provider-specific configuration and `AddFilter` rules remain effective. Existing rules are retained and rules added later work normally. Microsoft's provider specificity, longest category match and last equal-specificity rule determine the result. `None` disables matching categories. Configuration filters use Microsoft's normal reload behavior when the configuration provider supports it; conventional file options are read once at registration.
+Standard Microsoft `Logging:LogLevel` configuration, provider-specific configuration and `AddFilter` rules remain effective. Existing rules are retained and rules added later work normally. Microsoft's provider specificity, longest category match and last equal-specificity rule determine the result. `None` disables matching categories. Clc.Logging reuses the host's native binding to its `Logging` section. With defaults disabled, it supplies any missing binding before application filters. Other configuration bindings retain their order. Filter options reload through Microsoft's options monitor. File options are read once at registration.
 
-Without conflicting application policy, defaults are Information generally, Warning for `Microsoft`, Information for `Microsoft.Hosting.Lifetime`, and Warning for `System.Net.Http`. Category defaults fill gaps: explicit general `Default` or broader category rules take precedence, including over more-specific conventional defaults. Provider-specific rules keep native precedence. An application minimum other than Information is left alone and disables category-default insertion. General wildcard category rules also disable category-default insertion, leaving wildcard matching entirely to Microsoft. No provider-specific package defaults or forced minimum/maximum are installed.
+Without conflicting application policy, defaults are Information generally, Warning for `Microsoft`, Information for `Microsoft.Hosting.Lifetime`, and Warning for `System.Net.Http`. Category defaults fill gaps: explicit general `Default` or broader category rules take precedence, including over more-specific conventional defaults. Provider-specific rules keep native precedence. An application minimum other than Information is left alone and disables category-default insertion. A general wildcard rule such as `*Client=None` disables all three category defaults, including for other categories. Microsoft selects the matching rule. Each filter reload reevaluates whether the defaults apply. No provider-specific package defaults or forced minimum/maximum are installed.
 
 `options.LogLevels` contains configured general levels. Callback additions or changed values append native Microsoft filter rules at registration; unchanged entries remain managed by Microsoft's configuration provider. Use `builder.Logging.AddFilter(...)` for advanced policy and provider filters. Clearing the convenience dictionary does not remove application configuration rules.
 
@@ -179,11 +179,20 @@ finally { logging?.Dispose(); }
 
 Caller-owned `Create`, `Create(paths)` and `CreateForDirectory` apply the options callback immediately to bootstrap defaults, then reapply it to fresh configuration-derived options during registration. This callback can execute twice and must not rely on one-time side effects. Assign an application-owned layout in that callback to preserve it in both phases, for example `ClcLogging.Create("clc-my-app", options => options.Layout = applicationSafeLayout)`.
 
-Bootstrap never invokes `ConfigureNLog`. Host-owned registration executes its options callback only once, after configuration loading. Parameterless registration before Clc.Configuration initialization does not invoke it.
+A reference obtained from `logging.Logger` keeps the category `Clc.Logging.Startup` and writes only to the instance's NLog output throughout its lifetime.
 
-Each instance owns its NLog factory and never shuts down process-global NLog. Logging remains available through hosted-service stop and disposal. `Flush()` and `Dispose()` are safe to repeat. Writes are synchronous with file auto-flush; there is no package queue. A flush timeout cannot bound an operating system write already blocked.
+- Before registration, it uses the bootstrap options and stderr.
+- At caller-owned registration, it switches to the configured targets. Its initial filter snapshot includes native bindings, directly registered filter options (including earlier `AddFilter` rules), and callback overrides. Filters that need dependency injection, later registrations, and subsequent configuration changes take effect when the host constructs its logger factory.
+- During host operation, stop, and hosted-service disposal, ordinary events and `IsEnabled` follow the host's effective Microsoft filters for NLog, including reloads.
+- After host disposal, caller-owned logging keeps its targets and last effective filters until the owner disposes it. Disposal closes the targets and silences captured loggers. Accessing `Logger` on the disposed instance throws.
 
-`LogFatal()` bypasses Microsoft host/category filters and uses current NLog layouts and routing. Repeated calls with the same exception object are suppressed by that instance. It does not deduplicate exceptions previously logged through `ILogger`, arbitrary layouts or other providers. No automatic unhandled-exception logging is installed.
+Each instance can register with one host. A competing registration fails before running callbacks. A failed registration permits a retry. A successful registration commits the instance even if the host later fails to build.
+
+Host-owned registration validates settings, runs the options callback once, and passes the actual instance-local NLog configuration to `ConfigureNLog` before activation. Bootstrap never runs `ConfigureNLog`. The host activates and tracks the configured instance when constructing logging, including when the application clears providers. Dependency-validation failures occur before activation. If a later service throws after activation and `Build()` never returns the host or disposes its service provider, Microsoft hosting exposes no cleanup callback. Use caller ownership and an outer `finally` when cleanup must cover that failure path.
+
+`Flush()` and `Dispose()` are safe to repeat. Each instance owns its NLog factory. Writes are synchronous with file auto-flush. A flush timeout cannot bound an operating system write already blocked.
+
+`LogFatal()` bypasses Microsoft category, provider, and minimum-level filters and uses current NLog layouts and routing. Repeated calls with the same exception object are suppressed by that instance. It does not deduplicate exceptions previously logged through `ILogger`, arbitrary layouts or other providers. No automatic unhandled-exception logging is installed.
 
 ## Application policy and beta API changes
 
