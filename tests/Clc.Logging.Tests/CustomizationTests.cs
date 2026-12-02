@@ -297,6 +297,62 @@ public sealed class CustomizationTests
     }
 
     [TestMethod]
+    public void FailedTargetActivationReleasesOnlyContainerOwnedProviders()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var owned = new TrackedProvider();
+        using var external = new TrackedProvider();
+        builder.Services.AddSingleton<ILoggerProvider>(_ => owned);
+        builder.Logging.AddProvider(external);
+        var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        builder.AddClcLogging(paths, options => options.ConfigureNLog = config =>
+        {
+            config.LogFactory.ConfigurationChanged += (_, args) =>
+            {
+                if (args.ActivatedConfiguration == config) { throw new InvalidOperationException("target activation failed"); }
+            };
+        });
+        var error = Assert.ThrowsExactly<InvalidOperationException>(() => builder.Build());
+        Assert.AreEqual("target activation failed", error.Message);
+        Assert.AreEqual(1, owned.Disposals);
+        Assert.AreEqual(0, external.Disposals);
+    }
+
+    [TestMethod]
+    public void InvalidRetainedProviderWildcardLeavesOwnedLayoutUnopened()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var layout = new SyntheticSafeLayout();
+        builder.Services.AddSingleton<ILoggerProvider, TrackedProvider>();
+        var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        builder.AddClcLogging(paths, options => options.Layout = layout);
+        builder.Logging.AddFilter<TrackedProvider>("Bad*Name*", LogLevel.None);
+        builder.Services.AddSingleton<IHostLifetime>(sp =>
+        {
+            sp.GetRequiredService<ILoggerFactory>().CreateLogger("Application");
+            throw new AssertFailedException("Expected native logger creation to reject the wildcard.");
+        });
+
+        var error = Assert.ThrowsExactly<InvalidOperationException>(() => builder.Build());
+        StringAssert.Contains(error.Message, "wildcard");
+        Assert.AreEqual(0, layout.Initializations);
+        Assert.AreEqual(0, layout.Closures);
+    }
+
+    private sealed class TrackedProvider : ILoggerProvider, ILogger
+    {
+        public int Disposals { get; private set; }
+        public ILogger CreateLogger(string categoryName) => this;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) { }
+        public void Dispose() => Disposals++;
+    }
+
+    [TestMethod]
     public void ThrowingHostLifetimeClosesOwnedTargetsAfterItsFirstWrite()
     {
         using var fixture = new LoggingFixture();

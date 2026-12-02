@@ -39,9 +39,7 @@ public static class ClcLoggingBuilderExtensions
         logging.Register(builder.Configuration, (options, targets) =>
         {
             var services = builder.Services;
-            var original = services.ToHashSet();
-            ServiceDescriptor? replacedHost = null;
-            var hostIndex = -1;
+            var original = services.ToArray();
             try
             {
                 AddMissingBinding(builder);
@@ -60,6 +58,17 @@ public static class ClcLoggingBuilderExtensions
                     services.AddSingleton(_ => logging);
                 }
 
+                // Supply the native logger factory with a view of the selected monitor's final policy.
+                // The application's monitor, factory, cache and explicit ILoggerFactory registrations keep their lifetimes.
+                foreach (var descriptor in original.Where(d => !d.IsKeyedService &&
+                    d.ServiceType == typeof(ILoggerFactory) && d.ImplementationType == typeof(LoggerFactory)))
+                {
+                    services[services.IndexOf(descriptor)] = ServiceDescriptor.Describe(typeof(ILoggerFactory), sp =>
+                    {
+                        var monitor = new EffectiveFilters(sp.GetRequiredService<IOptionsMonitor<LoggerFilterOptions>>());
+                        return ActivatorUtilities.CreateInstance<LoggerFactory>(sp, monitor);
+                    }, descriptor.Lifetime);
+                }
                 var timeout = options.FlushTimeout;
                 ClcLogging Owner(IServiceProvider sp) => owned ? sp.GetRequiredService<ClcLogging>() : logging;
                 services.AddSingleton(sp => new HostFilters(Owner(sp),
@@ -70,8 +79,7 @@ public static class ClcLoggingBuilderExtensions
                 var host = services.LastOrDefault(d => !d.IsKeyedService && d.ServiceType == typeof(IHost));
                 if (host?.ImplementationFactory is { } createHost)
                 {
-                    hostIndex = services.IndexOf(host);
-                    services[hostIndex] = ServiceDescriptor.Describe(typeof(IHost), sp =>
+                    services[services.IndexOf(host)] = ServiceDescriptor.Describe(typeof(IHost), sp =>
                     {
                         HostFilters? filters = null;
                         try
@@ -80,19 +88,23 @@ public static class ClcLoggingBuilderExtensions
                             if (owned)
                             {
                                 // Complete native logger-factory validation before opening targets for host constructors.
-                                _ = sp.GetRequiredService<ILoggerFactory>();
+                                _ = sp.GetRequiredService<ILoggerFactory>().CreateLogger("Clc.Logging.Startup");
                                 logging.ActivateOwned(targets, timeout);
                             }
-                            return createHost(sp);
+                            var instance = (IHost)createHost(sp);
+                            return owned ? instance : new CallerHost(instance, filters);
                         }
-                        catch
+                        catch (Exception buildFailure)
                         {
-                            try { filters?.Detach(samplePredicates: false); }
-                            finally { if (owned) { logging.Dispose(); } }
+                            try
+                            {
+                                try { filters?.Detach(samplePredicates: false); }
+                                finally { DisposeFailedProvider(sp, owned ? logging : null); }
+                            }
+                            catch (Exception cleanupFailure) { throw new AggregateException(buildFailure, cleanupFailure); }
                             throw;
                         }
                     }, host.Lifetime);
-                    replacedHost = host;
                 }
                 else
                 {
@@ -106,15 +118,23 @@ public static class ClcLoggingBuilderExtensions
             }
             catch
             {
-                if (replacedHost is not null) { services[hostIndex] = replacedHost; }
-                foreach (var added in services.Where(service => !original.Contains(service)).ToArray())
+                if (!services.IsReadOnly)
                 {
-                    services.Remove(added);
+                    services.Clear();
+                    foreach (var descriptor in original) { services.Add(descriptor); }
                 }
                 throw;
             }
         });
         return builder;
+    }
+
+    // Build is synchronous. Let the failed root release the services it owns, including async-only providers.
+    private static void DisposeFailedProvider(IServiceProvider provider, ClcLogging? owner)
+    {
+        if (provider is IAsyncDisposable asyncRoot) { asyncRoot.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+        else if (provider is IDisposable root) { root.Dispose(); }
+        else { owner?.Dispose(); }
     }
 
     private static IHostApplicationBuilder AddOwned(IHostApplicationBuilder builder, Func<ClcLogging> create)
@@ -228,6 +248,44 @@ public static class ClcLoggingBuilderExtensions
         }
     }
 
+    private sealed class EffectiveFilters(IOptionsMonitor<LoggerFilterOptions> application) : IOptionsMonitor<LoggerFilterOptions>
+    {
+        public LoggerFilterOptions CurrentValue => ClcLoggingOptions.EffectivePolicy(application.CurrentValue);
+        public LoggerFilterOptions Get(string? name) => ForName(application.Get(name), name);
+        public IDisposable? OnChange(Action<LoggerFilterOptions, string?> listener) =>
+            application.OnChange((policy, name) => listener(ForName(policy, name), name));
+
+        private static LoggerFilterOptions ForName(LoggerFilterOptions policy, string? name) =>
+            string.IsNullOrEmpty(name) ? ClcLoggingOptions.EffectivePolicy(policy) : policy;
+    }
+
+    // Dispose starts before any host-owned service can clear state used by a startup predicate.
+    private sealed class CallerHost(IHost inner, HostFilters filters) : IHost, IAsyncDisposable
+    {
+        private int _disposed;
+        public IServiceProvider Services => inner.Services;
+        public Task StartAsync(CancellationToken cancellationToken) => inner.StartAsync(cancellationToken);
+        public Task StopAsync(CancellationToken cancellationToken) => inner.StopAsync(cancellationToken);
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) { return; }
+            try { filters.Detach(samplePredicates: true); }
+            finally { inner.Dispose(); }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) { return; }
+            try { filters.Detach(samplePredicates: true); }
+            finally
+            {
+                if (inner is IAsyncDisposable asyncHost) { await asyncHost.DisposeAsync().ConfigureAwait(false); }
+                else { inner.Dispose(); }
+            }
+        }
+    }
+
     private sealed class HostFilters(ClcLogging logging, IOptionsMonitor<LoggerFilterOptions> monitor, bool owned)
         : IDisposable
     {
@@ -257,7 +315,7 @@ public static class ClcLoggingBuilderExtensions
         {
             lock (_sync)
             {
-                if (!_disposed) { logging.UpdateFilters(monitor.CurrentValue, rememberDecisions: !owned); }
+                if (!_disposed) { logging.UpdateFilters(ClcLoggingOptions.EffectivePolicy(monitor.CurrentValue), rememberDecisions: !owned); }
             }
         }
 

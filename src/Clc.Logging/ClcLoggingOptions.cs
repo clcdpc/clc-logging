@@ -89,6 +89,25 @@ public sealed class ClcLoggingOptions
         }
     }
 
+    // Rule identity distinguishes our immutable defaults from an identical application rule.
+    private static readonly LoggerFilterRule[] ConventionalRules =
+    [
+        new(null, "Microsoft", LogLevel.Warning, null),
+        new(null, "Microsoft.Hosting.Lifetime", LogLevel.Information, null),
+        new(null, "System.Net.Http", LogLevel.Warning, null)
+    ];
+
+    internal static LoggerFilterOptions EffectivePolicy(LoggerFilterOptions application)
+    {
+        var result = new LoggerFilterOptions { MinLevel = application.MinLevel, CaptureScopes = application.CaptureScopes };
+        foreach (var rule in application.Rules)
+        {
+            if (!ConventionalRules.Contains(rule)) { result.Rules.Add(rule); }
+        }
+        ApplyDefaults(result);
+        return result;
+    }
+
     internal static void ApplyDefaults(LoggerFilterOptions filters)
     {
         // Microsoft already defaults MinLevel to Information. Respect an application's
@@ -96,20 +115,15 @@ public sealed class ClcLoggingOptions
         if (filters.MinLevel != LogLevel.Information || filters.Rules.Any(rule =>
             rule.ProviderName is null && (rule.CategoryName is null || rule.CategoryName.Contains('*')))) { return; }
         var applicationRules = filters.Rules.ToArray();
-        foreach (var (category, level) in new[]
-        {
-            ("Microsoft", LogLevel.Warning),
-            ("Microsoft.Hosting.Lifetime", LogLevel.Information),
-            ("System.Net.Http", LogLevel.Warning)
-        })
+        foreach (var convention in ConventionalRules)
         {
             if (applicationRules.Any(rule => rule.ProviderName is null &&
-                rule.CategoryName is { } parent && category.StartsWith(parent, StringComparison.OrdinalIgnoreCase)))
+                rule.CategoryName is { } parent && convention.CategoryName!.StartsWith(parent, StringComparison.OrdinalIgnoreCase)))
             {
                 continue;
             }
             // Provider-specific and more-specific application rules retain native precedence.
-            filters.Rules.Insert(0, new LoggerFilterRule(null, category, level, null));
+            filters.Rules.Insert(0, convention);
         }
     }
 

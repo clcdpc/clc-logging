@@ -146,6 +146,105 @@ public sealed class HostConstructionTests
         Assert.AreEqual(1, calls);
     }
 
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void ApplicationFactoryControlsFinalHttpPolicy(bool addWildcard)
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        builder.AddClcLogging(fixture.Logging);
+        if (addWildcard)
+        {
+            builder.Services.AddTransient<IOptionsFactory<LoggerFilterOptions>, WildcardFactory>();
+        }
+        else
+        {
+            builder.Services.AddSingleton<IOptionsFactory<LoggerFilterOptions>, FixedFactory>();
+        }
+
+        using var host = builder.Build();
+        var client = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("System.Net.Http.HttpClient");
+        client.LogInformation("below the conventional threshold");
+        if (addWildcard) { client.LogCritical("disabled by factory wildcard"); }
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+        Assert.AreEqual(!addWildcard, client.IsEnabled(LogLevel.Warning));
+        if (addWildcard)
+        {
+            // This application rule looks identical to the package convention and outranks the wildcard.
+            builder.Configuration["Logging:LogLevel:System.Net.Http"] = "Warning";
+            ((IConfigurationRoot)builder.Configuration).Reload();
+            client.LogWarning("explicit HTTP rule");
+            CollectionAssert.AreEqual(new[] { "explicit HTTP rule" }, fixture.Messages());
+        }
+    }
+
+    private sealed class WildcardFactory(IEnumerable<IConfigureOptions<LoggerFilterOptions>> setups,
+        IEnumerable<IPostConfigureOptions<LoggerFilterOptions>> post, IEnumerable<IValidateOptions<LoggerFilterOptions>> checks)
+        : OptionsFactory<LoggerFilterOptions>(setups, post, checks), IOptionsFactory<LoggerFilterOptions>
+    {
+        LoggerFilterOptions IOptionsFactory<LoggerFilterOptions>.Create(string name)
+        {
+            var options = Create(name);
+            options.Rules.Add(new LoggerFilterRule(null, "*Client", LogLevel.None, null));
+            return options;
+        }
+    }
+
+    private sealed class FixedFactory : IOptionsFactory<LoggerFilterOptions>
+    {
+        public LoggerFilterOptions Create(string name) => new() { MinLevel = LogLevel.Information };
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task StartupPolicyFreezesBeforeHostLifetimeClearsItsRules(bool disposeAsync)
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var startup = fixture.Logging.Logger;
+        builder.AddClcLogging(fixture.Logging);
+        var lifetime = new ClearingLifetime();
+        builder.Services.AddSingleton<IHostLifetime>(_ => lifetime);
+        builder.Logging.AddFilter((_, category, _) => lifetime.Allows(category));
+
+        var host = builder.Build();
+        try
+        {
+            Assert.IsFalse(startup.IsEnabled(LogLevel.Critical));
+            startup.LogCritical("blocked while live");
+        }
+        finally
+        {
+            if (disposeAsync) { await ((IAsyncDisposable)host).DisposeAsync(); }
+            else { host.Dispose(); }
+        }
+        Assert.IsTrue(lifetime.Disposed);
+        startup.LogCritical("blocked after disposal");
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+        Assert.AreEqual(0, lifetime.ReadsAfterDisposal);
+    }
+
+    private sealed class ClearingLifetime : IHostLifetime, IDisposable
+    {
+        private readonly HashSet<string> _blocked = ["Clc.Logging.Startup"];
+        public bool Disposed { get; private set; }
+        public int ReadsAfterDisposal { get; private set; }
+        public bool Allows(string? category)
+        {
+            if (Disposed) { ReadsAfterDisposal++; }
+            return category is null || !_blocked.Contains(category);
+        }
+        public Task WaitForStartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public void Dispose()
+        {
+            Disposed = true;
+            _blocked.Clear();
+        }
+    }
+
     private sealed class Lifetime : IHostLifetime
     {
         public Task WaitForStartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
