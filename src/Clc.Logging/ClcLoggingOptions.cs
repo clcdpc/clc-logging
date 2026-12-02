@@ -20,6 +20,13 @@ public sealed class ClcLoggingOptions
     /// <summary>Customizes the assembled host configuration before activation; never called during bootstrap.</summary>
     public Action<LoggingConfiguration>? ConfigureNLog { get; set; }
 
+    /// <summary>Optional policy for caller-owned startup predicate rules during standard Worker and Web host disposal.</summary>
+    /// <remarks>Use a side-effect-free callback backed by state that stays valid through disposal.
+    /// Return true or false to decide the selected predicate at that level. Return null to defer to the
+    /// live predicate on a logging call and to its last recorded decision when the host detaches.
+    /// Microsoft category, provider and minimum-level rules still apply.</remarks>
+    public Func<LogLevel, bool?>? StartupTeardownPolicy { get; set; }
+
     private KeyValuePair<string, LogLevel>[] _filterOverrides = [];
 
     internal static ClcLoggingOptions Read(IConfiguration? configuration, Action<ClcLoggingOptions>? configure)
@@ -89,38 +96,42 @@ public sealed class ClcLoggingOptions
         }
     }
 
+    // Rule identity distinguishes our immutable defaults from an identical application rule.
+    private static readonly LoggerFilterRule[] ConventionalRules =
+    [
+        new(null, "Microsoft", LogLevel.Warning, null),
+        new(null, "Microsoft.Hosting.Lifetime", LogLevel.Information, null),
+        new(null, "System.Net.Http", LogLevel.Warning, null)
+    ];
+
+    internal static LoggerFilterOptions EffectivePolicy(LoggerFilterOptions application)
+    {
+        var result = new LoggerFilterOptions { MinLevel = application.MinLevel, CaptureScopes = application.CaptureScopes };
+        foreach (var rule in application.Rules)
+        {
+            if (!ConventionalRules.Contains(rule)) { result.Rules.Add(rule); }
+        }
+        ApplyDefaults(result);
+        return result;
+    }
+
     internal static void ApplyDefaults(LoggerFilterOptions filters)
     {
         // Microsoft already defaults MinLevel to Information. Respect an application's
         // different minimum, and only fill category gaps left by its general rules.
-        if (filters.MinLevel != LogLevel.Information) { return; }
+        if (filters.MinLevel != LogLevel.Information || filters.Rules.Any(rule =>
+            rule.ProviderName is null && (rule.CategoryName is null || rule.CategoryName.Contains('*')))) { return; }
         var applicationRules = filters.Rules.ToArray();
-        foreach (var (category, level) in new[]
-        {
-            ("Microsoft", LogLevel.Warning),
-            ("Microsoft.Hosting.Lifetime", LogLevel.Information),
-            ("System.Net.Http", LogLevel.Warning)
-        })
+        foreach (var convention in ConventionalRules)
         {
             if (applicationRules.Any(rule => rule.ProviderName is null &&
-                MatchesCategory(rule.CategoryName, category)))
+                rule.CategoryName is { } parent && convention.CategoryName!.StartsWith(parent, StringComparison.OrdinalIgnoreCase)))
             {
                 continue;
             }
             // Provider-specific and more-specific application rules retain native precedence.
-            filters.Rules.Insert(0, new LoggerFilterRule(null, category, level, null));
+            filters.Rules.Insert(0, convention);
         }
-    }
-
-    private static bool MatchesCategory(string? pattern, string category)
-    {
-        if (pattern is null) { return true; }
-        var wildcard = pattern.IndexOf('*');
-        if (wildcard < 0) { return category.StartsWith(pattern, StringComparison.OrdinalIgnoreCase); }
-        // Only decide whether to fill this default's gap. Microsoft still selects
-        // the effective rule, including provider specificity and wildcard precedence.
-        return category.AsSpan().StartsWith(pattern.AsSpan(0, wildcard), StringComparison.OrdinalIgnoreCase) &&
-            category.AsSpan().EndsWith(pattern.AsSpan(wildcard + 1), StringComparison.OrdinalIgnoreCase);
     }
 
     private static void RequireObject(IConfigurationSection section)

@@ -3,6 +3,7 @@ using Clc.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using NLog.Config;
 using NLog.Layouts;
@@ -242,6 +243,285 @@ public sealed class CustomizationTests
             Assert.AreEqual(utc, timestamp.UtcDateTime);
             Assert.AreEqual(TimeZoneInfo.Local.GetUtcOffset(utc), timestamp.Offset);
         }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void InvalidFinalFilterOptionsLeaveOwnedTargetsInactive(bool clearProviders)
+    {
+        using var fixture = new LoggingFixture();
+        var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        var layout = new SyntheticSafeLayout();
+        var builder = fixture.Builder();
+        builder.AddClcLogging(paths, options => options.Layout = layout);
+        if (clearProviders) { builder.Logging.ClearProviders(); }
+        builder.Services.AddOptions<LoggerFilterOptions>().Validate<ClcLogging>((_, instance) =>
+        {
+            Assert.AreEqual(fixture.Logging.DirectoryPath, instance.DirectoryPath);
+            return false;
+        }, "invalid final policy");
+
+        var error = Assert.ThrowsExactly<OptionsValidationException>(() => builder.Build());
+        StringAssert.Contains(error.Message, "invalid final policy");
+        Assert.AreEqual(0, layout.Initializations);
+        Assert.AreEqual(0, layout.Closures);
+    }
+
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    [DataRow(true, true)]
+    public void LoggerFactoryAndRuleFailuresPrecedeOwnedTargetActivation(bool malformedWildcard, bool clearProviders)
+    {
+        using var fixture = new LoggingFixture();
+        var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        var layout = new SyntheticSafeLayout();
+        var builder = fixture.Builder();
+        builder.AddClcLogging(paths, options => options.Layout = layout);
+        if (clearProviders) { builder.Logging.ClearProviders(); }
+        if (malformedWildcard)
+        {
+            builder.Logging.AddFilter("Bad*Name*", LogLevel.None);
+            var error = Assert.ThrowsExactly<InvalidOperationException>(() => builder.Build());
+            StringAssert.Contains(error.Message, "wildcard");
+        }
+        else
+        {
+            builder.Services.AddOptions<LoggerFactoryOptions>().Validate(_ => false, "invalid logger factory");
+            Assert.ThrowsExactly<OptionsValidationException>(() => builder.Build());
+        }
+        Assert.AreEqual(0, layout.Initializations);
+        Assert.AreEqual(0, layout.Closures);
+    }
+
+    [TestMethod]
+    public void FailedTargetActivationReleasesOnlyContainerOwnedProviders()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var owned = new TrackedProvider();
+        using var external = new TrackedProvider();
+        builder.Services.AddSingleton<ILoggerProvider>(_ => owned);
+        builder.Logging.AddProvider(external);
+        var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        builder.AddClcLogging(paths, options => options.ConfigureNLog = config =>
+        {
+            config.LogFactory.ConfigurationChanged += (_, args) =>
+            {
+                if (args.ActivatedConfiguration == config) { throw new InvalidOperationException("target activation failed"); }
+            };
+        });
+        var error = Assert.ThrowsExactly<InvalidOperationException>(() => builder.Build());
+        Assert.AreEqual("target activation failed", error.Message);
+        Assert.AreEqual(1, owned.Disposals);
+        Assert.AreEqual(0, external.Disposals);
+    }
+
+    [TestMethod]
+    public void InvalidRetainedProviderWildcardLeavesOwnedLayoutUnopened()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var layout = new SyntheticSafeLayout();
+        builder.Services.AddSingleton<ILoggerProvider, TrackedProvider>();
+        var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        builder.AddClcLogging(paths, options => options.Layout = layout);
+        builder.Logging.AddFilter<TrackedProvider>("Bad*Name*", LogLevel.None);
+        builder.Services.AddSingleton<IHostLifetime>(sp =>
+        {
+            sp.GetRequiredService<ILoggerFactory>().CreateLogger("Application");
+            throw new AssertFailedException("Expected native logger creation to reject the wildcard.");
+        });
+
+        var error = Assert.ThrowsExactly<InvalidOperationException>(() => builder.Build());
+        StringAssert.Contains(error.Message, "wildcard");
+        Assert.AreEqual(0, layout.Initializations);
+        Assert.AreEqual(0, layout.Closures);
+    }
+
+    private sealed class TrackedProvider : ILoggerProvider, ILogger
+    {
+        public int Disposals { get; private set; }
+        public ILogger CreateLogger(string categoryName) => this;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) { }
+        public void Dispose() => Disposals++;
+    }
+
+    [TestMethod]
+    public void ThrowingHostLifetimeClosesOwnedTargetsAfterItsFirstWrite()
+    {
+        using var fixture = new LoggingFixture();
+        var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        var layout = new SyntheticSafeLayout();
+        var builder = fixture.Builder();
+        builder.AddClcLogging(paths, options => options.Layout = layout);
+        builder.Services.AddSingleton<IHostLifetime>(services =>
+        {
+            services.GetRequiredService<ILoggerFactory>().CreateLogger("Application").LogCritical("during build");
+            throw new InvalidOperationException("lifetime construction failed");
+        });
+
+        var error = Assert.ThrowsExactly<InvalidOperationException>(() => builder.Build());
+        Assert.AreEqual("lifetime construction failed", error.Message);
+        CollectionAssert.AreEqual(new[] { "safe:during build" }, fixture.Lines());
+        Assert.AreEqual(1, layout.Initializations);
+        Assert.AreEqual(1, layout.Closures);
+    }
+
+    [TestMethod]
+    public void BuildFailureClosesOwnedTargetsEvenWhenAnotherServiceThrowsDuringCleanup()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var layout = new SyntheticSafeLayout();
+        NLog.LogFactory? factory = null;
+        var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        builder.AddClcLogging(paths, options =>
+        {
+            options.Layout = layout;
+            options.ConfigureNLog = config => factory = config.LogFactory;
+        });
+        builder.Services.AddSingleton<ThrowingDisposable>();
+        builder.Services.AddSingleton<IHostLifetime>(services =>
+        {
+            _ = services.GetRequiredService<ThrowingDisposable>();
+            services.GetRequiredService<ILoggerFactory>().CreateLogger("Application").LogCritical("during build");
+            throw new InvalidOperationException("host construction failed");
+        });
+
+        try
+        {
+            var error = Assert.ThrowsExactly<AggregateException>(() => builder.Build());
+            CollectionAssert.AreEqual(new[] { "host construction failed", "service cleanup failed" },
+                error.InnerExceptions.Select(exception => exception.Message).ToArray());
+            CollectionAssert.AreEqual(new[] { "safe:during build" }, fixture.Lines());
+            Assert.AreEqual(1, layout.Initializations);
+            Assert.AreEqual(1, layout.Closures);
+        }
+        finally { factory?.Dispose(); }
+    }
+
+    private sealed class ThrowingDisposable : IDisposable
+    {
+        public void Dispose() => throw new InvalidOperationException("service cleanup failed");
+    }
+
+    [TestMethod]
+    public void OwnedTargetsRemainInactiveAcrossFailedDependencyValidation()
+    {
+        using var fixture = new LoggingFixture();
+        var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        var layout = new SyntheticSafeLayout();
+        for (var i = 0; i < 3; i++)
+        {
+            var builder = fixture.Builder();
+            builder.ConfigureContainer(new DefaultServiceProviderFactory(new ServiceProviderOptions { ValidateOnBuild = true }));
+            builder.AddClcLogging(paths, options => options.Layout = layout);
+            builder.Services.AddSingleton<InvalidService>();
+            var error = Assert.ThrowsExactly<AggregateException>(() => builder.Build());
+            StringAssert.Contains(error.ToString(), nameof(MissingService));
+            Assert.AreEqual(0, layout.Initializations);
+            Assert.AreEqual(0, layout.Closures);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void FailedTargetActivationClosesResourcesAndCallerCanRetry(bool owned)
+    {
+        using var capture = new ErrorCapture();
+        var layout = new SyntheticSafeLayout();
+        var fail = true;
+        void Configure(ClcLoggingOptions options)
+        {
+            options.ConfigureNLog = configuration =>
+            {
+                configuration.FindTargetByName<FileTarget>("file")!.Layout = layout;
+                if (fail)
+                {
+                    configuration.LogFactory.ConfigurationChanged += FailOnActivation;
+                }
+                void FailOnActivation(object? sender, LoggingConfigurationChangedEventArgs args)
+                {
+                    if (args.ActivatedConfiguration != configuration) { return; }
+                    configuration.LogFactory.ConfigurationChanged -= FailOnActivation;
+                    throw new InvalidOperationException("injected activation failure");
+                }
+            };
+        }
+        using var fixture = new LoggingFixture(Configure);
+        var builder = fixture.Builder();
+        var services = builder.Services.ToArray();
+        if (owned)
+        {
+            var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+            builder.AddClcLogging(paths, Configure);
+            Assert.AreEqual(0, layout.Initializations);
+            var error = Assert.ThrowsExactly<InvalidOperationException>(() => builder.Build());
+            Assert.AreEqual("injected activation failure", error.Message);
+        }
+        else
+        {
+            var startup = fixture.Logging.Logger;
+            var error = Assert.ThrowsExactly<InvalidOperationException>(() => builder.AddClcLogging(fixture.Logging));
+            Assert.AreEqual("injected activation failure", error.Message);
+            CollectionAssert.AreEqual(services, builder.Services.ToArray());
+            startup.LogInformation("back on stderr");
+            StringAssert.Contains(capture.ToString(), "back on stderr");
+        }
+        Assert.AreEqual(1, layout.Initializations);
+        Assert.AreEqual(1, layout.Closures);
+        if (!owned)
+        {
+            fail = false;
+            builder.AddClcLogging(fixture.Logging);
+            using (var host = builder.Build())
+            {
+                Assert.AreEqual(1, host.Services.GetServices<ILoggerProvider>().Count());
+                fixture.Logging.Logger.LogInformation("retry succeeded");
+                CollectionAssert.AreEqual(new[] { "safe:retry succeeded" }, fixture.Lines());
+            }
+            fixture.Logging.Dispose();
+            Assert.AreEqual(2, layout.Closures);
+        }
+    }
+
+    [TestMethod]
+    public void ThrowingNativeConfigurationCallbackLeavesBootstrapAndBuilderUsable()
+    {
+        var layout = new SyntheticSafeLayout();
+        using var capture = new ErrorCapture();
+        var fail = true;
+        using var fixture = new LoggingFixture(options => options.ConfigureNLog = configuration =>
+        {
+            configuration.FindTargetByName<FileTarget>("file")!.Layout = layout;
+            if (fail) { throw new InvalidOperationException("injected configuration failure"); }
+        });
+        var startup = fixture.Logging.Logger;
+        var builder = fixture.Builder();
+        var original = builder.Services.ToArray();
+        Assert.ThrowsExactly<InvalidOperationException>(() => builder.AddClcLogging(fixture.Logging));
+        Assert.AreEqual(0, layout.Initializations);
+        CollectionAssert.AreEqual(original, builder.Services.ToArray());
+        startup.LogInformation("bootstrap survived");
+        StringAssert.Contains(capture.ToString(), "bootstrap survived");
+        fail = false;
+        builder.AddClcLogging(fixture.Logging);
+        using var host = builder.Build();
+        startup.LogInformation("configured");
+        CollectionAssert.AreEqual(new[] { "safe:configured" }, fixture.Lines());
+    }
+
+    private sealed class MissingService;
+    private sealed class InvalidService(MissingService missing)
+    {
+        public MissingService Missing { get; } = missing;
     }
 
     // Test-only consumer policy; Clc.Logging knows nothing about this transformation.

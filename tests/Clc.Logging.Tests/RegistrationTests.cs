@@ -174,6 +174,69 @@ public sealed class RegistrationTests
         else { Assert.ThrowsExactly<ObjectDisposedException>(() => first.LogFatal(new InvalidOperationException())); }
     }
 
+    [TestMethod]
+    public async Task CallerRegistrationClaimsTheInstanceBeforeCallbacks()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var calls = 0;
+        using var fixture = new LoggingFixture(_ =>
+        {
+            if (Interlocked.Increment(ref calls) == 2)
+            {
+                entered.Set();
+                Assert.IsTrue(release.Wait(TimeSpan.FromSeconds(15)));
+            }
+        });
+        var winner = fixture.Builder();
+        var loser = fixture.Builder(new() { ["Logging:LogLevel:Default"] = "None" });
+        var original = loser.Services.ToArray();
+        var registration = Task.Run(() => winner.AddClcLogging(fixture.Logging));
+        try
+        {
+            Assert.IsTrue(entered.Wait(TimeSpan.FromSeconds(15)));
+            Assert.ThrowsExactly<InvalidOperationException>(() => loser.AddClcLogging(fixture.Logging));
+            CollectionAssert.AreEqual(original, loser.Services.ToArray());
+            using var independent = new LoggingFixture();
+            using var independentHost = independent.Build();
+        }
+        finally { release.Set(); }
+        await registration;
+        using (var host = winner.Build())
+        {
+            host.Services.GetRequiredService<ILogger<RegistrationTests>>().LogInformation("winner");
+        }
+        Assert.AreEqual(2, calls);
+        CollectionAssert.AreEqual(new[] { "winner" }, fixture.Messages());
+        Assert.ThrowsExactly<InvalidOperationException>(() => loser.AddClcLogging(fixture.Logging));
+        fixture.Logging.Dispose();
+        Assert.ThrowsExactly<ObjectDisposedException>(() => loser.AddClcLogging(fixture.Logging));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void InvalidNativeProviderLevelFailsRegistrationAndCanBeCorrected(bool owned)
+    {
+        using var fixture = new LoggingFixture();
+        var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        var builder = fixture.Builder(new() { ["Logging:NLog:LogLevel:App"] = "invalid" });
+        var original = builder.Services.ToArray();
+        void Register()
+        {
+            if (owned) { builder.AddClcLogging(paths); }
+            else { builder.AddClcLogging(fixture.Logging); }
+        }
+        Assert.ThrowsExactly<InvalidOperationException>(Register);
+        CollectionAssert.AreEqual(original, builder.Services.ToArray());
+        builder.Configuration["Logging:NLog:LogLevel:App"] = "Debug";
+        Register();
+        using var host = builder.Build();
+        Assert.AreEqual(1, host.Services.GetServices<ILoggerProvider>().Count());
+        host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("App").LogDebug("corrected");
+        CollectionAssert.AreEqual(new[] { "corrected" }, fixture.Messages());
+    }
+
     private sealed class RegistrationFixture : IDisposable
     {
         private readonly string _root = Directory.CreateTempSubdirectory("Clc.Logging.Registration-").FullName;
