@@ -73,6 +73,7 @@ public static class ClcLoggingBuilderExtensions
                 ClcLogging Owner(IServiceProvider sp) => owned ? sp.GetRequiredService<ClcLogging>() : logging;
                 services.AddSingleton(sp => new HostFilters(Owner(sp),
                     sp.GetRequiredService<IOptionsMonitor<LoggerFilterOptions>>(), owned).Attach());
+                services.AddSingleton<HostFilterCleanup>();
                 services.AddSingleton<ILoggerProvider>(sp => Owner(sp).CreateProvider());
 
                 // Worker and Web both resolve this singleton as the last service in Build().
@@ -92,6 +93,8 @@ public static class ClcLoggingBuilderExtensions
                                 logging.ActivateOwned(targets, timeout);
                             }
                             var instance = (IHost)createHost(sp);
+                            // DI disposes in reverse order. Track cleanup after IHostLifetime and before hosted services.
+                            _ = sp.GetRequiredService<HostFilterCleanup>();
                             return owned ? instance : new CallerHost(instance, filters);
                         }
                         catch (Exception buildFailure)
@@ -109,7 +112,7 @@ public static class ClcLoggingBuilderExtensions
                 else
                 {
                     // Custom builders without the native host factory can attach through logging options.
-                    services.AddOptions<LoggerFactoryOptions>().Configure<HostFilters>((_, _) =>
+                    services.AddOptions<LoggerFactoryOptions>().Configure<HostFilterCleanup>((_, _) =>
                     {
                         if (owned) { logging.ActivateOwned(targets, timeout); }
                     });
@@ -132,9 +135,16 @@ public static class ClcLoggingBuilderExtensions
     // Build is synchronous. Let the failed root release the services it owns, including async-only providers.
     private static void DisposeFailedProvider(IServiceProvider provider, ClcLogging? owner)
     {
-        if (provider is IAsyncDisposable asyncRoot) { asyncRoot.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
-        else if (provider is IDisposable root) { root.Dispose(); }
-        else { owner?.Dispose(); }
+        try
+        {
+            if (provider is IAsyncDisposable asyncRoot) { asyncRoot.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+            else if (provider is IDisposable root) { root.Dispose(); }
+        }
+        finally
+        {
+            // A throwing service can prevent the container from reaching the owned logger.
+            owner?.Dispose();
+        }
     }
 
     private static IHostApplicationBuilder AddOwned(IHostApplicationBuilder builder, Func<ClcLogging> create)
@@ -259,7 +269,7 @@ public static class ClcLoggingBuilderExtensions
             string.IsNullOrEmpty(name) ? ClcLoggingOptions.EffectivePolicy(policy) : policy;
     }
 
-    // Dispose starts before any host-owned service can clear state used by a startup predicate.
+    // Keep caller-owned filters independent of the host even if container disposal aborts.
     private sealed class CallerHost(IHost inner, HostFilters filters) : IHost, IAsyncDisposable
     {
         private int _disposed;
@@ -270,24 +280,28 @@ public static class ClcLoggingBuilderExtensions
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) { return; }
-            try { filters.Detach(samplePredicates: true); }
-            finally { inner.Dispose(); }
+            try { inner.Dispose(); }
+            finally { filters.Detach(samplePredicates: false); }
         }
 
         public async ValueTask DisposeAsync()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) { return; }
-            try { filters.Detach(samplePredicates: true); }
-            finally
+            try
             {
                 if (inner is IAsyncDisposable asyncHost) { await asyncHost.DisposeAsync().ConfigureAwait(false); }
                 else { inner.Dispose(); }
             }
+            finally { filters.Detach(samplePredicates: false); }
         }
     }
 
+    private sealed class HostFilterCleanup(HostFilters filters) : IDisposable
+    {
+        public void Dispose() => filters.Detach(samplePredicates: true);
+    }
+
     private sealed class HostFilters(ClcLogging logging, IOptionsMonitor<LoggerFilterOptions> monitor, bool owned)
-        : IDisposable
     {
         private readonly object _sync = new();
         private IDisposable? _subscription;
@@ -318,8 +332,6 @@ public static class ClcLoggingBuilderExtensions
                 if (!_disposed) { logging.UpdateFilters(ClcLoggingOptions.EffectivePolicy(monitor.CurrentValue), rememberDecisions: !owned); }
             }
         }
-
-        public void Dispose() => Detach(samplePredicates: true);
 
         public void Detach(bool samplePredicates)
         {

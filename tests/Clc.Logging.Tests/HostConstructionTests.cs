@@ -226,6 +226,44 @@ public sealed class HostConstructionTests
         Assert.AreEqual(0, lifetime.ReadsAfterDisposal);
     }
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void StartupHonorsRestrictionsAppliedDuringServiceDisposal(bool reload)
+    {
+        const string category = "Clc.Logging.Startup";
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var startup = fixture.Logging.Logger;
+        var allow = true;
+        builder.AddClcLogging(fixture.Logging);
+        if (!reload) { builder.Logging.AddFilter(category, _ => allow); }
+        builder.Services.AddSingleton(_ => new DisposalAction(() =>
+        {
+            if (reload)
+            {
+                builder.Configuration["Logging:LogLevel:" + category] = "None";
+                ((IConfigurationRoot)builder.Configuration).Reload();
+            }
+            else { allow = false; }
+            startup.LogCritical("disabled during service disposal");
+        }));
+
+        using (var host = builder.Build())
+        {
+            _ = host.Services.GetRequiredService<DisposalAction>();
+            Assert.IsTrue(startup.IsEnabled(LogLevel.Critical));
+        }
+        startup.LogCritical("disabled after host disposal");
+        Assert.IsFalse(startup.IsEnabled(LogLevel.Critical));
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+    }
+
+    private sealed class DisposalAction(Action action) : IDisposable
+    {
+        public void Dispose() => action();
+    }
+
     private sealed class ClearingLifetime : IHostLifetime, IDisposable
     {
         private readonly HashSet<string> _blocked = ["Clc.Logging.Startup"];

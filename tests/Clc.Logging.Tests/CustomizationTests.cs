@@ -374,6 +374,44 @@ public sealed class CustomizationTests
     }
 
     [TestMethod]
+    public void BuildFailureClosesOwnedTargetsEvenWhenAnotherServiceThrowsDuringCleanup()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var layout = new SyntheticSafeLayout();
+        NLog.LogFactory? factory = null;
+        var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        builder.AddClcLogging(paths, options =>
+        {
+            options.Layout = layout;
+            options.ConfigureNLog = config => factory = config.LogFactory;
+        });
+        builder.Services.AddSingleton<ThrowingDisposable>();
+        builder.Services.AddSingleton<IHostLifetime>(services =>
+        {
+            _ = services.GetRequiredService<ThrowingDisposable>();
+            services.GetRequiredService<ILoggerFactory>().CreateLogger("Application").LogCritical("during build");
+            throw new InvalidOperationException("host construction failed");
+        });
+
+        try
+        {
+            var error = Assert.ThrowsExactly<AggregateException>(() => builder.Build());
+            CollectionAssert.AreEqual(new[] { "host construction failed", "service cleanup failed" },
+                error.InnerExceptions.Select(exception => exception.Message).ToArray());
+            CollectionAssert.AreEqual(new[] { "safe:during build" }, fixture.Lines());
+            Assert.AreEqual(1, layout.Initializations);
+            Assert.AreEqual(1, layout.Closures);
+        }
+        finally { factory?.Dispose(); }
+    }
+
+    private sealed class ThrowingDisposable : IDisposable
+    {
+        public void Dispose() => throw new InvalidOperationException("service cleanup failed");
+    }
+
+    [TestMethod]
     public void OwnedTargetsRemainInactiveAcrossFailedDependencyValidation()
     {
         using var fixture = new LoggingFixture();
