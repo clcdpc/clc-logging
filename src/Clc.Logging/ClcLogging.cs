@@ -179,7 +179,7 @@ public sealed class ClcLogging : IDisposable
         lock (_lifetime)
         {
             if (_disposed != 0) { return; }
-            var startup = Logger; // Validate native category selection on refresh even if the host cleared providers.
+            _ = Logger; // Validate native category selection on refresh even if the host cleared providers.
             bool[]? decisions = null;
             if (rememberDecisions && filters.Rules.Any(rule => rule.Filter is not null))
             {
@@ -194,16 +194,15 @@ public sealed class ClcLogging : IDisposable
             }
             _filters.Update(filters);
             _startupDecisions = decisions;
-            if (decisions is not null) { SampleDecisions(startup); }
         }
     }
 
-    internal void DetachHostFilters()
+    internal void DetachHostFilters(bool samplePredicates)
     {
         lock (_lifetime)
         {
             if (_disposed != 0 || _startupDecisions is not { } decisions) { return; }
-            SampleDecisions(Logger);
+            if (samplePredicates) { SampleDecisions(Logger); }
             var saved = new bool[decisions.Length];
             for (var i = 0; i < saved.Length; i++) { saved[i] = Volatile.Read(ref decisions[i]); }
             _filters.Update(MapPredicates(_filters.CurrentValue, _ => (_, _, level) =>

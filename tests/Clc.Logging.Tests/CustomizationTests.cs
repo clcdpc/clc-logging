@@ -297,6 +297,27 @@ public sealed class CustomizationTests
     }
 
     [TestMethod]
+    public void ThrowingHostLifetimeClosesOwnedTargetsAfterItsFirstWrite()
+    {
+        using var fixture = new LoggingFixture();
+        var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        var layout = new SyntheticSafeLayout();
+        var builder = fixture.Builder();
+        builder.AddClcLogging(paths, options => options.Layout = layout);
+        builder.Services.AddSingleton<IHostLifetime>(services =>
+        {
+            services.GetRequiredService<ILoggerFactory>().CreateLogger("Application").LogCritical("during build");
+            throw new InvalidOperationException("lifetime construction failed");
+        });
+
+        var error = Assert.ThrowsExactly<InvalidOperationException>(() => builder.Build());
+        Assert.AreEqual("lifetime construction failed", error.Message);
+        CollectionAssert.AreEqual(new[] { "safe:during build" }, fixture.Lines());
+        Assert.AreEqual(1, layout.Initializations);
+        Assert.AreEqual(1, layout.Closures);
+    }
+
+    [TestMethod]
     public void OwnedTargetsRemainInactiveAcrossFailedDependencyValidation()
     {
         using var fixture = new LoggingFixture();

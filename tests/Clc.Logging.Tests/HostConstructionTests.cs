@@ -1,0 +1,199 @@
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace Clc.Logging.Tests;
+
+[TestClass]
+public sealed class HostConstructionTests
+{
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ApplicationMonitorSuppressesCriticalEvents(bool registerAfterLogging)
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        void RegisterMonitor() => builder.Services.AddSingleton(typeof(IOptionsMonitor<>), typeof(ApplicationMonitor<>));
+        if (!registerAfterLogging) { RegisterMonitor(); }
+        builder.AddClcLogging(fixture.Logging);
+        if (registerAfterLogging) { RegisterMonitor(); }
+
+        using var host = builder.Build();
+        var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Sensitive");
+        logger.LogCritical("disabled by application monitor");
+        Assert.IsFalse(logger.IsEnabled(LogLevel.Critical));
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+    }
+
+    private sealed class ApplicationMonitor<T>(IOptionsFactory<T> factory) : IOptionsMonitor<T> where T : class
+    {
+        public T CurrentValue => Get(Options.DefaultName);
+        public T Get(string? name)
+        {
+            var options = factory.Create(name ?? Options.DefaultName);
+            if (options is LoggerFilterOptions filters)
+            {
+                filters.Rules.Add(new LoggerFilterRule(null, "Sensitive", LogLevel.None, null));
+            }
+            return options;
+        }
+        public IDisposable? OnChange(Action<T, string?> listener) => null;
+    }
+
+    [TestMethod]
+    public void ExplicitStockMonitorKeepsHttpWarningDefault()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        builder.Services.AddSingleton<IOptionsMonitor<LoggerFilterOptions>, OptionsMonitor<LoggerFilterOptions>>();
+        builder.AddClcLogging(fixture.Logging);
+
+        using var host = builder.Build();
+        var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("System.Net.Http.HttpClient");
+        logger.LogInformation("below the conventional threshold");
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+        Assert.IsTrue(logger.IsEnabled(LogLevel.Warning));
+    }
+
+    [TestMethod]
+    public void ApplicationValidatorSeesConventionalRules()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        builder.Services.AddOptions<LoggerFilterOptions>().Validate(options =>
+            options.Rules.Any(rule => rule.CategoryName == "System.Net.Http" && rule.LogLevel == LogLevel.Warning),
+            "Missing HTTP warning threshold.");
+        builder.AddClcLogging(fixture.Logging);
+        using var host = builder.Build();
+    }
+
+    [TestMethod]
+    public void OwnedLoggerWritesHostLifetimeConstructionEvent()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        builder.AddClcLogging(ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!));
+        builder.Services.AddSingleton<IHostLifetime>(services =>
+        {
+            services.GetRequiredService<ILoggerFactory>().CreateLogger("Application").LogCritical("lifetime constructed");
+            return new Lifetime();
+        });
+
+        using var host = builder.Build();
+        host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Application").LogCritical("after build");
+        CollectionAssert.AreEqual(new[] { "lifetime constructed", "after build" }, fixture.Messages());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void CallerFiltersApplyDuringHostConstructionAndAfterFailure(bool failBuild)
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var startup = fixture.Logging.Logger;
+        builder.AddClcLogging(fixture.Logging);
+        builder.Logging.AddFilter("Clc.Logging.Startup", LogLevel.None);
+        builder.Services.AddSingleton<IHostLifetime>(services =>
+        {
+            _ = services.GetRequiredService<ILoggerFactory>();
+            if (failBuild) { throw new InvalidOperationException("failed host lifetime"); }
+            startup.LogCritical("disabled during construction");
+            return new Lifetime();
+        });
+
+        if (failBuild)
+        {
+            var error = Assert.ThrowsExactly<InvalidOperationException>(() => builder.Build());
+            Assert.AreEqual("failed host lifetime", error.Message);
+            startup.LogCritical("disabled after failed build");
+        }
+        else
+        {
+            using var host = builder.Build();
+        }
+        Assert.IsFalse(startup.IsEnabled(LogLevel.Critical));
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+    }
+
+    [TestMethod]
+    public void FailedBuildFreezesObservedDecisionsWithoutCallingThePredicateAgain()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var startup = fixture.Logging.Logger;
+        builder.AddClcLogging(fixture.Logging);
+        var calls = 0;
+        builder.Logging.AddFilter((_, category, _) =>
+        {
+            if (category == "Clc.Logging.Startup") { calls++; }
+            return true;
+        });
+        builder.Services.AddSingleton<IHostLifetime>(_ =>
+        {
+            Assert.IsTrue(startup.IsEnabled(LogLevel.Critical));
+            throw new InvalidOperationException("failed host lifetime");
+        });
+
+        var error = Assert.ThrowsExactly<InvalidOperationException>(() => builder.Build());
+        Assert.AreEqual("failed host lifetime", error.Message);
+        startup.LogCritical("observed level");
+        startup.LogWarning("unobserved level");
+        CollectionAssert.AreEqual(new[] { "observed level" }, fixture.Messages());
+        Assert.AreEqual(1, calls);
+    }
+
+    private sealed class Lifetime : IHostLifetime
+    {
+        public Task WaitForStartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    }
+
+    [TestMethod]
+    public void BuildAndReloadPreserveFirstCriticalAllowance()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        builder.AddClcLogging(fixture.Logging);
+        var remaining = 1;
+        builder.Logging.AddFilter((_, category, level) => category == "Clc.Logging.Startup"
+            && level == LogLevel.Critical && Interlocked.Exchange(ref remaining, 0) == 1);
+
+        using var host = builder.Build();
+        ((IConfigurationRoot)builder.Configuration).Reload();
+        fixture.Logging.Logger.LogCritical("first real event");
+        fixture.Logging.Logger.LogCritical("allowance spent");
+        Assert.IsTrue(File.Exists(fixture.TodayFile));
+        CollectionAssert.AreEqual(new[] { "first real event" }, fixture.Messages());
+    }
+
+    [TestMethod]
+    public void StartupPredicateCanResolveTheCompletedHost()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        builder.AddClcLogging(fixture.Logging);
+        IHost? observed = null;
+        var evaluating = false;
+        var reentered = false;
+        builder.Services.AddOptions<LoggerFilterOptions>().Configure<IServiceProvider>((options, services) =>
+            options.Rules.Add(new LoggerFilterRule(null, "Clc.Logging.Startup", null, (_, _, level) =>
+            {
+                if (level != LogLevel.Critical) { return false; }
+                if (evaluating) { reentered = true; return false; } // Bound recursion if Build invokes the predicate.
+                evaluating = true;
+                try { observed = services.GetRequiredService<IHost>(); }
+                finally { evaluating = false; }
+                return true;
+            })));
+
+        using var host = builder.Build();
+        Assert.IsNull(observed);
+        Assert.IsTrue(fixture.Logging.Logger.IsEnabled(LogLevel.Critical));
+        Assert.AreSame(host, observed);
+        Assert.IsFalse(reentered);
+    }
+}
