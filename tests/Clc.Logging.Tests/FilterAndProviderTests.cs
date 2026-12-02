@@ -736,6 +736,160 @@ public sealed class FilterAndProviderTests
         }
     }
 
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public void ApplicationSelectedOptionsFactoryKeepsFinalFilterPrecedence(bool closed, bool after)
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        void RegisterFactory()
+        {
+            if (closed) { builder.Services.AddTransient<IOptionsFactory<LoggerFilterOptions>, OptionsFactory<LoggerFilterOptions>>(); }
+            else { builder.Services.AddTransient(typeof(IOptionsFactory<>), typeof(ApplicationFactory<>)); }
+        }
+        if (!after) { RegisterFactory(); }
+        builder.AddClcLogging(fixture.Logging);
+        if (after) { RegisterFactory(); }
+        var hideClients = true;
+        builder.Services.PostConfigure<LoggerFilterOptions>(o =>
+        {
+            if (hideClients) { o.Rules.Add(new LoggerFilterRule(null, "*Client", LogLevel.None, null)); }
+        });
+        using var host = builder.Build();
+        var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        var client = factory.CreateLogger("System.Net.Http.HttpClient");
+        Assert.IsFalse(client.IsEnabled(LogLevel.Critical));
+        client.LogCritical("hidden by wildcard");
+        hideClients = false;
+        ((IConfigurationRoot)builder.Configuration).Reload();
+        Assert.IsTrue(client.IsEnabled(LogLevel.Warning));
+        Assert.IsFalse(client.IsEnabled(LogLevel.Information));
+        if (!closed)
+        {
+            var sensitive = factory.CreateLogger("Sensitive");
+            Assert.IsFalse(sensitive.IsEnabled(LogLevel.Critical));
+            sensitive.LogCritical("hidden by application factory");
+        }
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+    }
+
+    private sealed class ApplicationFactory<T>(IEnumerable<IConfigureOptions<T>> setups,
+        IEnumerable<IPostConfigureOptions<T>> post, IEnumerable<IValidateOptions<T>> validations) : IOptionsFactory<T> where T : class
+    {
+        private readonly OptionsFactory<T> _factory = new(setups, post, validations);
+        public T Create(string name)
+        {
+            var options = _factory.Create(name);
+            if (options is LoggerFilterOptions filters) { filters.Rules.Add(new LoggerFilterRule(null, "Sensitive", LogLevel.None, null)); }
+            return options;
+        }
+    }
+
+    [TestMethod]
+    public void FilterOptionsCanEnumerateLoggingProviders()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        builder.AddClcLogging(fixture.Logging);
+        builder.Services.AddOptions<LoggerFilterOptions>().Configure<IServiceProvider>((options, sp) =>
+        {
+            Assert.AreEqual(1, sp.GetServices<ILoggerProvider>().OfType<NLogLoggerProvider>().Count());
+            options.MinLevel = LogLevel.Error;
+        });
+        using var host = builder.Build();
+        Assert.IsFalse(fixture.Logging.Logger.IsEnabled(LogLevel.Warning));
+        fixture.Logging.Logger.LogError("provider-aware filter");
+        CollectionAssert.AreEqual(new[] { "provider-aware filter" }, fixture.Messages());
+    }
+
+    [TestMethod]
+    public void UnrelatedConstrainedOptionsSetupPreservesRegistrationTimeAddFilter()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        builder.Services.AddTransient(typeof(IConfigureOptions<>), typeof(OtherSetup<>));
+        builder.Logging.AddFilter("Clc.Logging.Startup", LogLevel.None);
+        var startup = fixture.Logging.Logger;
+        builder.AddClcLogging(fixture.Logging);
+        Assert.IsFalse(startup.IsEnabled(LogLevel.Critical));
+        startup.LogCritical("hidden before Build");
+        using var host = builder.Build();
+        Assert.IsFalse(startup.IsEnabled(LogLevel.Critical));
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+    }
+
+    private interface IOtherOptions;
+    private sealed class OtherSetup<T> : IConfigureOptions<T> where T : class, IOtherOptions
+    {
+        public void Configure(T options) => Assert.Fail("This setup only applies to IOtherOptions.");
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void TeardownKeepsLastSuccessfulDecisionForLateFilterDependencies(bool firstResolvedOnReload)
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var startup = fixture.Logging.Logger;
+        builder.Services.AddSingleton<LevelGate>();
+        builder.AddClcLogging(fixture.Logging);
+        var reloaded = false;
+        builder.Services.AddOptions<LoggerFilterOptions>().Configure<IServiceProvider>((options, services) =>
+        {
+            if (firstResolvedOnReload && !reloaded) { return; }
+            var gate = firstResolvedOnReload ? services.GetRequiredService<LevelGate>() : null;
+            options.Rules.Add(new LoggerFilterRule(null, "Clc.Logging.Startup", null,
+                (_, _, level) => (gate ?? services.GetRequiredService<LevelGate>()).Allows(level)));
+        });
+        using (var host = builder.Build())
+        {
+            reloaded = true;
+            if (firstResolvedOnReload) { ((IConfigurationRoot)builder.Configuration).Reload(); }
+            var gate = host.Services.GetRequiredService<LevelGate>();
+            gate.Enabled = LogLevel.Critical;
+            Assert.IsFalse(startup.IsEnabled(LogLevel.Warning));
+            Assert.IsTrue(startup.IsEnabled(LogLevel.Critical));
+        }
+        Assert.IsTrue(startup.IsEnabled(LogLevel.Critical));
+        Assert.IsFalse(startup.IsEnabled(LogLevel.Warning));
+        startup.LogWarning("hidden");
+        startup.LogCritical("retained");
+        CollectionAssert.AreEqual(new[] { "retained" }, fixture.Messages());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ExplicitLoggerFactoryOptionsPreserveStartupAttachmentAndReload(bool web)
+    {
+        using var fixture = new LoggingFixture();
+        IHostApplicationBuilder builder = web ? WebApplication.CreateBuilder() : fixture.Builder();
+        builder.Logging.ClearProviders();
+        var startup = fixture.Logging.Logger;
+        builder.Services.AddSingleton<IOptions<LoggerFactoryOptions>>(Options.Create(new LoggerFactoryOptions()));
+        builder.AddClcLogging(fixture.Logging);
+        const string key = "Logging:LogLevel:Clc.Logging.Startup";
+        builder.Configuration[key] = "None";
+        using (var host = BuildHost(builder))
+        {
+            var native = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Clc.Logging.Startup");
+            Assert.IsFalse(native.IsEnabled(LogLevel.Critical));
+            Assert.IsFalse(startup.IsEnabled(LogLevel.Critical));
+            startup.LogCritical("hidden");
+            builder.Configuration[key] = "Trace";
+            ((IConfigurationRoot)builder.Configuration).Reload();
+            Assert.IsTrue(native.IsEnabled(LogLevel.Trace));
+            Assert.IsTrue(startup.IsEnabled(LogLevel.Trace));
+            startup.LogTrace("reloaded");
+        }
+        startup.LogTrace("retained");
+        CollectionAssert.AreEqual(new[] { "reloaded", "retained" }, fixture.Messages());
+    }
+
     private static IHost BuildHost(IHostApplicationBuilder builder) =>
         builder is WebApplicationBuilder web ? web.Build() : ((HostApplicationBuilder)builder).Build();
 

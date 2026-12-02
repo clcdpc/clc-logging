@@ -10,6 +10,7 @@ using NLog.Layouts;
 using NLog.Targets;
 using NLog.Targets.Wrappers;
 using LogLevel = Microsoft.Extensions.Logging.LogLevel;
+using Filter = System.Func<string?, string?, Microsoft.Extensions.Logging.LogLevel, bool>;
 using ILogger = Microsoft.Extensions.Logging.ILogger;
 
 namespace Clc.Logging;
@@ -23,6 +24,7 @@ public sealed class ClcLogging : IDisposable
     private readonly object _lifetime = new();
     private readonly StartupFilters _filters = new();
     private readonly LoggerFactory _startup;
+    private bool[]? _startupDecisions;
     private TimeSpan _flushTimeout = TimeSpan.FromSeconds(5);
     private int _disposed;
     private int _registered;
@@ -39,9 +41,14 @@ public sealed class ClcLogging : IDisposable
         DirectoryPath = Path.Combine(applicationDataDirectory, "Logs");
         _configure = configure;
         _startup = new LoggerFactory([], _filters);
-        if (!callerOwned) { return; }
         try
         {
+            if (!callerOwned)
+            {
+                _factory.Configuration = new LoggingConfiguration(_factory);
+                _startup.AddProvider(CreateProvider());
+                return;
+            }
             var options = ClcLoggingOptions.Read(null, configure);
             var filters = new LoggerFilterOptions { MinLevel = LogLevel.Information };
             options.ApplyOverrides(filters);
@@ -158,7 +165,6 @@ public sealed class ClcLogging : IDisposable
         try
         {
             _factory.Configuration = configuration;
-            _startup.AddProvider(CreateProvider());
             _flushTimeout = timeout;
         }
         catch
@@ -168,11 +174,27 @@ public sealed class ClcLogging : IDisposable
         }
     }
 
-    internal void UpdateFilters(LoggerFilterOptions filters)
+    internal void UpdateFilters(LoggerFilterOptions filters, bool rememberDecisions)
     {
         lock (_lifetime)
         {
-            if (_disposed == 0) { _filters.Update(filters); }
+            if (_disposed != 0) { return; }
+            var startup = Logger; // Validate native category selection on refresh even if the host cleared providers.
+            bool[]? decisions = null;
+            if (rememberDecisions && filters.Rules.Any(rule => rule.Filter is not null))
+            {
+                var allowed = new bool[(int)LogLevel.None];
+                decisions = allowed;
+                filters = MapPredicates(filters, predicate => (provider, category, level) =>
+                {
+                    var enabled = predicate(provider, category, level);
+                    if ((uint)level < allowed.Length) { Volatile.Write(ref allowed[(int)level], enabled); }
+                    return enabled;
+                });
+            }
+            _filters.Update(filters);
+            _startupDecisions = decisions;
+            if (decisions is not null) { SampleDecisions(startup); }
         }
     }
 
@@ -180,37 +202,34 @@ public sealed class ClcLogging : IDisposable
     {
         lock (_lifetime)
         {
-            var live = _filters.CurrentValue;
-            if (_disposed != 0 || !live.Rules.Any(rule => rule.Filter is not null)) { return; }
-
-            // Probe Microsoft's selection for this one category/provider. Recording the decision
-            // inside each rule keeps later NLog routing changes independent of the snapshot.
-            var allowed = new bool[(int)LogLevel.None];
-            var probe = new LoggerFilterOptions();
-            var fallback = new LoggerFilterRule(null, null, live.MinLevel, null);
-            foreach (var rule in live.Rules.Prepend(fallback))
-            {
-                probe.Rules.Add(new LoggerFilterRule(rule.ProviderName, rule.CategoryName, rule.LogLevel, (provider, category, level) =>
-                {
-                    try { allowed[(int)level] = rule.Filter?.Invoke(provider, category, level) ?? true; }
-                    catch (Exception) { /* A predicate unavailable during teardown leaves this level disabled. */ }
-                    return false;
-                }));
-            }
-
-            using var provider = CreateProvider();
-            using var factory = new LoggerFactory([provider], probe);
-            var logger = factory.CreateLogger("Clc.Logging.Startup");
-            for (var level = LogLevel.Trace; level < LogLevel.None; level++)
-            {
-                logger.IsEnabled(level);
-            }
-
-            var detached = new LoggerFilterOptions { CaptureScopes = live.CaptureScopes };
-            detached.Rules.Add(new LoggerFilterRule(null, null, null, (_, _, level) =>
-                (uint)level < allowed.Length && allowed[(int)level]));
-            _filters.Update(detached);
+            if (_disposed != 0 || _startupDecisions is not { } decisions) { return; }
+            SampleDecisions(Logger);
+            var saved = new bool[decisions.Length];
+            for (var i = 0; i < saved.Length; i++) { saved[i] = Volatile.Read(ref decisions[i]); }
+            _filters.Update(MapPredicates(_filters.CurrentValue, _ => (_, _, level) =>
+                (uint)level < saved.Length && saved[(int)level]));
+            _startupDecisions = null;
         }
+    }
+
+    private static void SampleDecisions(ILogger startup)
+    {
+        for (var level = LogLevel.Trace; level < LogLevel.None; level++)
+        {
+            try { startup.IsEnabled(level); }
+            catch (Exception) { /* Keep the last successful predicate result if a dependency is unavailable. */ }
+        }
+    }
+
+    private static LoggerFilterOptions MapPredicates(LoggerFilterOptions policy, Func<Filter, Filter> map)
+    {
+        var copy = new LoggerFilterOptions { MinLevel = policy.MinLevel, CaptureScopes = policy.CaptureScopes };
+        foreach (var rule in policy.Rules)
+        {
+            copy.Rules.Add(rule.Filter is null ? rule :
+                new LoggerFilterRule(rule.ProviderName, rule.CategoryName, rule.LogLevel, map(rule.Filter)));
+        }
+        return copy;
     }
 
     internal NLogLoggerProvider CreateProvider() => new(new NLogProviderOptions

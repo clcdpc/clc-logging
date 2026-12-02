@@ -12,9 +12,6 @@ namespace Clc.Logging;
 
 public static class ClcLoggingBuilderExtensions
 {
-    private static readonly IPostConfigureOptions<LoggerFilterOptions> Defaults =
-        new PostConfigureOptions<LoggerFilterOptions>(Options.DefaultName, ClcLoggingOptions.ApplyDefaults);
-
     /// <summary>Registers host-owned logging using paths established by Clc.Configuration.</summary>
     /// <remarks>Call AddClcConfiguration or AddClcConfigurationWithBootstrap successfully first.
     /// Configuration is validated here. The host activates and owns the configured targets.</remarks>
@@ -44,16 +41,17 @@ public static class ClcLoggingBuilderExtensions
         {
             var services = builder.Services;
             var original = services.ToHashSet();
+            ServiceDescriptor? replacedHost = null;
+            var hostIndex = -1;
             try
             {
                 AddMissingBinding(builder);
                 var overrides = new ConfigureOptions<LoggerFilterOptions>(options.ApplyOverrides);
                 services.AddSingleton<IConfigureOptions<LoggerFilterOptions>>(overrides);
-                services.AddSingleton(Defaults);
-                services.TryAddTransient<IOptionsFactory<LoggerFilterOptions>>(sp => FilterFactory(
-                    sp.GetServices<IConfigureOptions<LoggerFilterOptions>>(),
-                    sp.GetServices<IPostConfigureOptions<LoggerFilterOptions>>(),
-                    sp.GetServices<IValidateOptions<LoggerFilterOptions>>()));
+                services.TryAddSingleton<IOptionsMonitor<LoggerFilterOptions>>(sp => new OptionsMonitor<LoggerFilterOptions>(
+                    new FilterDefaults(sp.GetRequiredService<IOptionsFactory<LoggerFilterOptions>>()),
+                    sp.GetServices<IOptionsChangeTokenSource<LoggerFilterOptions>>(),
+                    sp.GetRequiredService<IOptionsMonitorCache<LoggerFilterOptions>>()));
                 if (owned)
                 {
                     // Check native bindings now, then validate the complete host policy before opening targets.
@@ -67,26 +65,43 @@ public static class ClcLoggingBuilderExtensions
                 }
 
                 var timeout = options.FlushTimeout;
-                services.AddSingleton(sp =>
+                ClcLogging Owner(IServiceProvider sp) => owned ? sp.GetRequiredService<ClcLogging>() : logging;
+                services.AddSingleton(sp => new HostFilters(Owner(sp), sp.GetRequiredService<IOptionsMonitor<LoggerFilterOptions>>(), owned));
+                services.AddSingleton<ILoggerProvider>(sp => Owner(sp).CreateProvider());
+
+                // Worker and Web both resolve this singleton as the last service in Build().
+                var host = services.LastOrDefault(d => !d.IsKeyedService && d.ServiceType == typeof(IHost));
+                void Attach(HostFilters filters)
                 {
-                    // Track the owner first so filter options can depend on ClcLogging itself.
-                    var instance = owned ? sp.GetRequiredService<ClcLogging>() : logging;
-                    var monitor = sp.GetRequiredService<IOptionsMonitor<LoggerFilterOptions>>();
-                    // Resolve filter dependencies before DI tracks HostFilters, so they outlive its shutdown snapshot.
-                    _ = monitor.CurrentValue;
-                    if (owned) { instance.ActivateOwned(targets, timeout); }
-                    return new HostFilters(instance, monitor, owned);
-                });
-                services.AddSingleton<ILoggerProvider>(sp => sp.GetRequiredService<HostFilters>().Logging.CreateProvider());
-                // The standard LoggerFactory requests these options even after ClearProviders().
-                services.AddOptions<LoggerFactoryOptions>().Configure<HostFilters>((_, filters) => filters.Attach());
-                if (!owned)
-                {
-                    logging.ActivateCaller(targets, options.FlushTimeout, RegistrationFilters(services, overrides));
+                    filters.Attach();
+                    if (owned) { logging.ActivateOwned(targets, timeout); }
                 }
+                if (host?.ImplementationFactory is { } createHost)
+                {
+                    hostIndex = services.IndexOf(host);
+                    services[hostIndex] = ServiceDescriptor.Describe(typeof(IHost), sp =>
+                    {
+                        var instance = (IHost)createHost(sp);
+                        try { Attach(sp.GetRequiredService<HostFilters>()); }
+                        catch
+                        {
+                            instance.Dispose();
+                            throw;
+                        }
+                        return instance;
+                    }, host.Lifetime);
+                    replacedHost = host;
+                }
+                else
+                {
+                    // Custom builders without the native host factory can attach through logging options.
+                    services.AddOptions<LoggerFactoryOptions>().Configure<HostFilters>((_, filters) => Attach(filters));
+                }
+                if (!owned) { logging.ActivateCaller(targets, timeout, RegistrationFilters(services, overrides)); }
             }
             catch
             {
+                if (replacedHost is not null) { services[hostIndex] = replacedHost; }
                 foreach (var added in services.Where(service => !original.Contains(service)).ToArray())
                 {
                     services.Remove(added);
@@ -122,17 +137,31 @@ public static class ClcLoggingBuilderExtensions
     }
 
     private static IEnumerable<ServiceDescriptor> Descriptors<T>(IServiceCollection services) =>
-        services.Where(d => !d.IsKeyedService && (d.ServiceType == typeof(T) || d.ServiceType == typeof(T).GetGenericTypeDefinition()));
+        services.Where(d =>
+        {
+            if (d.IsKeyedService) { return false; }
+            if (d.ServiceType == typeof(T)) { return true; }
+            if (d.ServiceType != typeof(T).GetGenericTypeDefinition() || d.ImplementationType is not { } open) { return false; }
+            try { return typeof(T).IsAssignableFrom(open.MakeGenericType(typeof(T).GenericTypeArguments)); }
+            catch (ArgumentException) { return false; } // Native DI skips incompatible generic constraints in enumerations.
+        });
 
     private static bool IsNativeBinding(IConfigureOptions<LoggerFilterOptions> setup) =>
         setup.GetType().Assembly == typeof(ILoggerProviderConfigurationFactory).Assembly;
 
-    private static OptionsFactory<LoggerFilterOptions> FilterFactory(
-        IEnumerable<IConfigureOptions<LoggerFilterOptions>> setups,
-        IEnumerable<IPostConfigureOptions<LoggerFilterOptions>> post,
-        IEnumerable<IValidateOptions<LoggerFilterOptions>> validations) =>
-        // Run after all application post-configuration, including steps registered later, and before validation.
-        new(setups, post.Where(step => !ReferenceEquals(step, Defaults)).Append(Defaults), validations);
+    // Keep the application's selected factory and apply conventions to its completed, validated policy.
+    private sealed class FilterDefaults(IOptionsFactory<LoggerFilterOptions> factory) : IOptionsFactory<LoggerFilterOptions>
+    {
+        public LoggerFilterOptions Create(string name)
+        {
+            var application = factory.Create(name);
+            if (name != Options.DefaultName) { return application; }
+            var result = new LoggerFilterOptions { MinLevel = application.MinLevel, CaptureScopes = application.CaptureScopes };
+            foreach (var rule in application.Rules) { result.Rules.Add(rule); }
+            ClcLoggingOptions.ApplyDefaults(result);
+            return result;
+        }
+    }
 
     private static LoggerFilterOptions RegistrationFilters(IServiceCollection services, IConfigureOptions<LoggerFilterOptions> overrides)
     {
@@ -147,7 +176,9 @@ public static class ClcLoggingBuilderExtensions
         var post = complete ? Descriptors<IPostConfigureOptions<LoggerFilterOptions>>(services)
             .TakeWhile(d => d.ImplementationInstance is IPostConfigureOptions<LoggerFilterOptions>)
             .Select(d => (IPostConfigureOptions<LoggerFilterOptions>)d.ImplementationInstance!) : [];
-        return FilterFactory(available, post, []).Create(Options.DefaultName);
+        var filters = new OptionsFactory<LoggerFilterOptions>(available, post).Create(Options.DefaultName);
+        ClcLoggingOptions.ApplyDefaults(filters);
+        return filters;
     }
 
     [DynamicDependency(DynamicallyAccessedMemberTypes.PublicProperties, "Microsoft.Extensions.Logging.Configuration.LoggingConfiguration", "Microsoft.Extensions.Logging.Configuration")]
@@ -201,8 +232,6 @@ public static class ClcLoggingBuilderExtensions
         private IDisposable? _subscription;
         private bool _disposed;
 
-        public ClcLogging Logging { get; } = logging;
-
         public void Attach()
         {
             lock (_sync)
@@ -219,7 +248,7 @@ public static class ClcLoggingBuilderExtensions
         {
             lock (_sync)
             {
-                if (!_disposed) { Logging.UpdateFilters(monitor.CurrentValue); }
+                if (!_disposed) { logging.UpdateFilters(monitor.CurrentValue, rememberDecisions: !owned); }
             }
         }
 
@@ -229,7 +258,7 @@ public static class ClcLoggingBuilderExtensions
             {
                 if (_disposed) { return; }
                 _disposed = true;
-                if (!owned) { Logging.DetachHostFilters(); }
+                if (!owned) { logging.DetachHostFilters(); }
             }
             _subscription?.Dispose();
         }

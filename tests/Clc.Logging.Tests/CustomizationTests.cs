@@ -269,6 +269,34 @@ public sealed class CustomizationTests
     }
 
     [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    [DataRow(true, true)]
+    public void LoggerFactoryAndRuleFailuresPrecedeOwnedTargetActivation(bool malformedWildcard, bool clearProviders)
+    {
+        using var fixture = new LoggingFixture();
+        var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        var layout = new SyntheticSafeLayout();
+        var builder = fixture.Builder();
+        builder.AddClcLogging(paths, options => options.Layout = layout);
+        if (clearProviders) { builder.Logging.ClearProviders(); }
+        if (malformedWildcard)
+        {
+            builder.Logging.AddFilter("Bad*Name*", LogLevel.None);
+            var error = Assert.ThrowsExactly<InvalidOperationException>(() => builder.Build());
+            StringAssert.Contains(error.Message, "wildcard");
+        }
+        else
+        {
+            builder.Services.AddOptions<LoggerFactoryOptions>().Validate(_ => false, "invalid logger factory");
+            Assert.ThrowsExactly<OptionsValidationException>(() => builder.Build());
+        }
+        Assert.AreEqual(0, layout.Initializations);
+        Assert.AreEqual(0, layout.Closures);
+    }
+
+    [TestMethod]
     public void OwnedTargetsRemainInactiveAcrossFailedDependencyValidation()
     {
         using var fixture = new LoggingFixture();
