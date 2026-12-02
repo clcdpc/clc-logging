@@ -25,6 +25,7 @@ public sealed class ClcLogging : IDisposable
     private readonly StartupFilters _filters = new();
     private readonly LoggerFactory _startup;
     private bool[]? _startupDecisions;
+    private bool _disposingHost;
     private TimeSpan _flushTimeout = TimeSpan.FromSeconds(5);
     private int _disposed;
     private int _registered;
@@ -187,13 +188,30 @@ public sealed class ClcLogging : IDisposable
                 decisions = allowed;
                 filters = MapPredicates(filters, predicate => (provider, category, level) =>
                 {
-                    var enabled = predicate(provider, category, level);
-                    if ((uint)level < allowed.Length) { Volatile.Write(ref allowed[(int)level], enabled); }
-                    return enabled;
+                    try
+                    {
+                        var enabled = predicate(provider, category, level);
+                        if ((uint)level < allowed.Length) { Volatile.Write(ref allowed[(int)level], enabled); }
+                        return enabled;
+                    }
+                    catch (ObjectDisposedException) when (Volatile.Read(ref _disposingHost))
+                    {
+                        return (uint)level < allowed.Length && Volatile.Read(ref allowed[(int)level]);
+                    }
                 });
             }
             _filters.Update(filters);
             _startupDecisions = decisions;
+        }
+    }
+
+    internal void PrepareForHostDisposal()
+    {
+        lock (_lifetime)
+        {
+            if (_disposed != 0) { return; }
+            Volatile.Write(ref _disposingHost, true);
+            if (_startupDecisions is not null) { SampleDecisions(Logger); }
         }
     }
 
@@ -202,7 +220,7 @@ public sealed class ClcLogging : IDisposable
         lock (_lifetime)
         {
             if (_disposed != 0 || _startupDecisions is not { } decisions) { return; }
-            if (samplePredicates) { SampleDecisions(Logger); }
+            if (samplePredicates && !_disposingHost) { SampleDecisions(Logger); }
             var saved = new bool[decisions.Length];
             for (var i = 0; i < saved.Length; i++) { saved[i] = Volatile.Read(ref decisions[i]); }
             _filters.Update(MapPredicates(_filters.CurrentValue, _ => (_, _, level) =>

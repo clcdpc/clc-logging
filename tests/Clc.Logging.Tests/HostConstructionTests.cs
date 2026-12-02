@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -205,7 +206,7 @@ public sealed class HostConstructionTests
         var builder = fixture.Builder();
         var startup = fixture.Logging.Logger;
         builder.AddClcLogging(fixture.Logging);
-        var lifetime = new ClearingLifetime();
+        var lifetime = new DisposablePolicy();
         builder.Services.AddSingleton<IHostLifetime>(_ => lifetime);
         builder.Logging.AddFilter((_, category, _) => lifetime.Allows(category));
 
@@ -259,12 +260,97 @@ public sealed class HostConstructionTests
         Assert.IsFalse(File.Exists(fixture.TodayFile));
     }
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task StartupLoggingSurvivesLazyFilterDependencyDuringDisposal(bool web)
+    {
+        using var fixture = new LoggingFixture();
+        IHostApplicationBuilder builder = web ? WebApplication.CreateBuilder() : fixture.Builder();
+        builder.Logging.ClearProviders();
+        var startup = fixture.Logging.Logger;
+        builder.AddClcLogging(fixture.Logging);
+        AddLazyStartupFilter(builder.Services);
+        builder.Services.AddSingleton(_ => new DisposalAction(() =>
+            startup.LogCritical("during service disposal")));
+
+        var host = web ? (IHost)((WebApplicationBuilder)builder).Build() : ((HostApplicationBuilder)builder).Build();
+        try
+        {
+            _ = host.Services.GetRequiredService<DisposalAction>();
+            Assert.IsTrue(startup.IsEnabled(LogLevel.Critical));
+        }
+        finally
+        {
+            if (web) { await ((IAsyncDisposable)host).DisposeAsync(); }
+            else { host.Dispose(); }
+        }
+
+        startup.LogCritical("after host disposal");
+        CollectionAssert.AreEqual(new[] { "during service disposal", "after host disposal" }, fixture.Messages());
+    }
+
+    [TestMethod]
+    public void StartupKeepsUnobservedSeverityWhenLazyFilterDependencyBecomesUnavailable()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var startup = fixture.Logging.Logger;
+        builder.AddClcLogging(fixture.Logging);
+        AddLazyStartupFilter(builder.Services);
+
+        using (var host = builder.Build())
+        {
+            Assert.IsFalse(startup.IsEnabled(LogLevel.Warning));
+        }
+
+        Assert.IsTrue(startup.IsEnabled(LogLevel.Critical));
+        startup.LogCritical("allowed by the last live policy");
+        CollectionAssert.AreEqual(new[] { "allowed by the last live policy" }, fixture.Messages());
+    }
+
+    [TestMethod]
+    public void DisposedFilterDependencyCannotClearAnObservedRestriction()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var startup = fixture.Logging.Logger;
+        builder.AddClcLogging(fixture.Logging);
+        builder.Services.AddSingleton<DisposablePolicy>();
+        DisposablePolicy? policy = null;
+        builder.Logging.AddFilter((_, category, _) => policy?.Allows(category) ?? false);
+
+        using (var host = builder.Build())
+        {
+            policy = host.Services.GetRequiredService<DisposablePolicy>();
+            Assert.IsFalse(startup.IsEnabled(LogLevel.Critical));
+        }
+
+        Assert.IsTrue(policy.Disposed);
+        startup.LogCritical("blocked after disposal");
+        Assert.AreEqual(0, policy.ReadsAfterDisposal);
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+    }
+
+    private static void AddLazyStartupFilter(IServiceCollection services)
+    {
+        services.AddSingleton<CriticalOnlyPolicy>();
+        services.AddOptions<LoggerFilterOptions>().Configure<IServiceProvider>((options, provider) =>
+            options.Rules.Add(new LoggerFilterRule(null, "Clc.Logging.Startup", null,
+                (_, _, level) => provider.GetRequiredService<CriticalOnlyPolicy>().Allows(level))));
+    }
+
+    private sealed class CriticalOnlyPolicy
+    {
+        public bool Allows(LogLevel level) => level == LogLevel.Critical;
+    }
+
     private sealed class DisposalAction(Action action) : IDisposable
     {
         public void Dispose() => action();
     }
 
-    private sealed class ClearingLifetime : IHostLifetime, IDisposable
+    private sealed class DisposablePolicy : IHostLifetime, IDisposable
     {
         private readonly HashSet<string> _blocked = ["Clc.Logging.Startup"];
         public bool Disposed { get; private set; }

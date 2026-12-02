@@ -280,7 +280,11 @@ public static class ClcLoggingBuilderExtensions
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) { return; }
-            try { inner.Dispose(); }
+            try
+            {
+                filters.PrepareForDisposal();
+                inner.Dispose();
+            }
             finally { filters.Detach(samplePredicates: false); }
         }
 
@@ -289,6 +293,7 @@ public static class ClcLoggingBuilderExtensions
             if (Interlocked.Exchange(ref _disposed, 1) != 0) { return; }
             try
             {
+                filters.PrepareForDisposal();
                 if (inner is IAsyncDisposable asyncHost) { await asyncHost.DisposeAsync().ConfigureAwait(false); }
                 else { inner.Dispose(); }
             }
@@ -330,6 +335,15 @@ public static class ClcLoggingBuilderExtensions
             lock (_sync)
             {
                 if (!_disposed) { logging.UpdateFilters(ClcLoggingOptions.EffectivePolicy(monitor.CurrentValue), rememberDecisions: !owned); }
+            }
+        }
+
+        // Sample while the root can resolve lazy dependencies. Keep listening for policy changes.
+        public void PrepareForDisposal()
+        {
+            lock (_sync)
+            {
+                if (!_disposed) { logging.PrepareForHostDisposal(); }
             }
         }
 
