@@ -153,14 +153,13 @@ public sealed class ClcLogging : IDisposable
         }
     }
 
-    internal ClcLogging ActivateOwned(LoggingConfiguration configuration, TimeSpan timeout)
+    internal void ActivateOwned(LoggingConfiguration configuration, TimeSpan timeout)
     {
         try
         {
             _factory.Configuration = configuration;
             _startup.AddProvider(CreateProvider());
             _flushTimeout = timeout;
-            return this;
         }
         catch
         {
@@ -174,6 +173,43 @@ public sealed class ClcLogging : IDisposable
         lock (_lifetime)
         {
             if (_disposed == 0) { _filters.Update(filters); }
+        }
+    }
+
+    internal void DetachHostFilters()
+    {
+        lock (_lifetime)
+        {
+            var live = _filters.CurrentValue;
+            if (_disposed != 0 || !live.Rules.Any(rule => rule.Filter is not null)) { return; }
+
+            // Probe Microsoft's selection for this one category/provider. Recording the decision
+            // inside each rule keeps later NLog routing changes independent of the snapshot.
+            var allowed = new bool[(int)LogLevel.None];
+            var probe = new LoggerFilterOptions();
+            var fallback = new LoggerFilterRule(null, null, live.MinLevel, null);
+            foreach (var rule in live.Rules.Prepend(fallback))
+            {
+                probe.Rules.Add(new LoggerFilterRule(rule.ProviderName, rule.CategoryName, rule.LogLevel, (provider, category, level) =>
+                {
+                    try { allowed[(int)level] = rule.Filter?.Invoke(provider, category, level) ?? true; }
+                    catch (Exception) { /* A predicate unavailable during teardown leaves this level disabled. */ }
+                    return false;
+                }));
+            }
+
+            using var provider = CreateProvider();
+            using var factory = new LoggerFactory([provider], probe);
+            var logger = factory.CreateLogger("Clc.Logging.Startup");
+            for (var level = LogLevel.Trace; level < LogLevel.None; level++)
+            {
+                logger.IsEnabled(level);
+            }
+
+            var detached = new LoggerFilterOptions { CaptureScopes = live.CaptureScopes };
+            detached.Rules.Add(new LoggerFilterRule(null, null, null, (_, _, level) =>
+                (uint)level < allowed.Length && allowed[(int)level]));
+            _filters.Update(detached);
         }
     }
 

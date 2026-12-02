@@ -591,6 +591,151 @@ public sealed class FilterAndProviderTests
         CollectionAssert.AreEqual(new[] { "Found {Count}|3|early|7|Lookup|detail" }, fixture.Lines());
     }
 
+    [TestMethod]
+    public void CallerKeepsFinalStartupPredicateDecisionsAfterItsDependencyIsDisposed()
+    {
+        using var fixture = new LoggingFixture();
+        var startup = fixture.Logging.Logger;
+        var builder = fixture.Builder();
+        builder.Services.AddSingleton<LevelGate>();
+        builder.AddClcLogging(fixture.Logging);
+        builder.Services.AddOptions<LoggerFilterOptions>().Configure<IServiceProvider>((options, services) =>
+        {
+            var gate = services.GetRequiredService<LevelGate>();
+            options.Rules.Add(new LoggerFilterRule(typeof(NLogLoggerProvider).FullName, "*Startup", null,
+                (_, _, level) => gate.Allows(level)));
+        });
+        LevelGate gate;
+        using (var host = builder.Build())
+        {
+            gate = host.Services.GetRequiredService<LevelGate>();
+            Assert.IsTrue(startup.IsEnabled(LogLevel.Warning));
+            gate.Enabled = LogLevel.Debug;
+            Assert.IsFalse(startup.IsEnabled(LogLevel.Warning));
+            Assert.IsTrue(startup.IsEnabled(LogLevel.Debug));
+            gate.Enabled = LogLevel.Critical;
+        }
+        Assert.IsTrue(gate.Disposed);
+        foreach (var logger in new[] { startup, fixture.Logging.Logger })
+        {
+            Assert.IsFalse(logger.IsEnabled(LogLevel.Debug));
+            logger.LogDebug("hidden");
+            Assert.IsTrue(logger.IsEnabled(LogLevel.Critical));
+            logger.LogCritical("caller after host");
+        }
+        CollectionAssert.AreEqual(new[] { "caller after host", "caller after host" }, fixture.Messages());
+    }
+
+    private sealed class LevelGate : IDisposable
+    {
+        public LogLevel Enabled { get; set; } = LogLevel.Warning;
+        public bool Disposed { get; private set; }
+        public bool Allows(LogLevel level)
+        {
+            ObjectDisposedException.ThrowIf(Disposed, this);
+            return level == Enabled;
+        }
+        public void Dispose() => Disposed = true;
+    }
+
+    [TestMethod]
+    public void PostConfiguredWildcardSuppressesBothProvidersAndDefaultsReturnOnReload()
+    {
+        using var fixture = new LoggingFixture();
+        using var retained = new RecordingProvider();
+        var builder = fixture.Builder();
+        builder.Logging.AddProvider(retained);
+        builder.AddClcLogging(fixture.Logging);
+        var disableClients = true;
+        builder.Services.PostConfigure<LoggerFilterOptions>(options =>
+        {
+            if (disableClients) { options.Rules.Add(new LoggerFilterRule(null, "*Client", LogLevel.None, null)); }
+        });
+        using var host = builder.Build();
+        var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("System.Net.Http.HttpClient");
+        Assert.IsFalse(logger.IsEnabled(LogLevel.Critical));
+        logger.LogCritical("hidden by wildcard");
+        disableClients = false;
+        ((IConfigurationRoot)builder.Configuration).Reload();
+        Assert.IsFalse(logger.IsEnabled(LogLevel.Information));
+        logger.LogWarning("restored default");
+        CollectionAssert.AreEqual(new[] { "restored default" }, retained.Messages);
+        CollectionAssert.AreEqual(retained.Messages, fixture.Messages());
+    }
+
+    [TestMethod]
+    public void BootstrapDefersPostConfigurationThatNeedsAnEarlierService()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder(new() { ["Logging:LogLevel:Clc.Logging.Startup"] = "None" });
+        builder.Services.AddSingleton<LevelGate>();
+        builder.Services.AddOptions<LoggerFilterOptions>().Configure<LevelGate>((options, gate) => options.MinLevel = gate.Enabled);
+        var calls = 0;
+        builder.Services.PostConfigure<LoggerFilterOptions>(options =>
+        {
+            Assert.AreEqual(LogLevel.Warning, options.MinLevel);
+            calls++;
+        });
+
+        builder.AddClcLogging(fixture.Logging);
+        Assert.AreEqual(0, calls);
+        Assert.IsFalse(fixture.Logging.Logger.IsEnabled(LogLevel.Critical));
+        using var host = builder.Build();
+        Assert.AreEqual(1, calls);
+        Assert.IsFalse(fixture.Logging.Logger.IsEnabled(LogLevel.Critical));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ConcurrentReloadDuringBindingLookupDoesNotDuplicateTheNativeBinding(bool readAfterReload)
+    {
+        Assert.AreEqual(Observe(false), Observe(true));
+
+        (int Rules, int Notifications) Observe(bool package)
+        {
+            using var fixture = new LoggingFixture();
+            var builder = fixture.Builder(new() { ["Logging:LogLevel:Compared"] = "Error" });
+            var root = (IConfigurationRoot)builder.Configuration;
+            var bound = new ReloadingSection(root.GetSection("Logging"), root, readAfterReload);
+            builder.Logging.AddConfiguration(bound);
+            bound.ReloadOnNextRead = true;
+            if (package) { builder.AddClcLogging(fixture.Logging); }
+            Assert.AreEqual(!package, bound.ReloadOnNextRead);
+            bound.ReloadOnNextRead = false;
+            using var host = builder.Build();
+            var monitor = host.Services.GetRequiredService<IOptionsMonitor<LoggerFilterOptions>>();
+            var changes = 0;
+            using var subscription = monitor.OnChange(_ => changes++);
+            root.Reload();
+            var rules = monitor.CurrentValue.Rules.Count(rule => rule.CategoryName == "Compared");
+            Assert.AreEqual(1, rules);
+            return (rules, changes);
+        }
+    }
+
+    private sealed class ReloadingSection(IConfigurationSection section, IConfigurationRoot root, bool readAfterReload) : IConfigurationSection
+    {
+        public bool ReloadOnNextRead { get; set; }
+        public string Key => section.Key;
+        public string Path => section.Path;
+        public string? Value { get => section.Value; set => section.Value = value; }
+        public string? this[string key] { get => section[key]; set => section[key] = value; }
+        public IEnumerable<IConfigurationSection> GetChildren() => section.GetChildren();
+        public IConfigurationSection GetSection(string key) => section.GetSection(key);
+        public Microsoft.Extensions.Primitives.IChangeToken GetReloadToken()
+        {
+            var token = section.GetReloadToken();
+            if (ReloadOnNextRead)
+            {
+                ReloadOnNextRead = false;
+                root.Reload();
+                if (readAfterReload) { return section.GetReloadToken(); }
+            }
+            return token;
+        }
+    }
+
     private static IHost BuildHost(IHostApplicationBuilder builder) =>
         builder is WebApplicationBuilder web ? web.Build() : ((HostApplicationBuilder)builder).Build();
 

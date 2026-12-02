@@ -3,6 +3,7 @@ using Clc.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using NLog.Config;
 using NLog.Layouts;
@@ -242,6 +243,29 @@ public sealed class CustomizationTests
             Assert.AreEqual(utc, timestamp.UtcDateTime);
             Assert.AreEqual(TimeZoneInfo.Local.GetUtcOffset(utc), timestamp.Offset);
         }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void InvalidFinalFilterOptionsLeaveOwnedTargetsInactive(bool clearProviders)
+    {
+        using var fixture = new LoggingFixture();
+        var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        var layout = new SyntheticSafeLayout();
+        var builder = fixture.Builder();
+        builder.AddClcLogging(paths, options => options.Layout = layout);
+        if (clearProviders) { builder.Logging.ClearProviders(); }
+        builder.Services.AddOptions<LoggerFilterOptions>().Validate<ClcLogging>((_, instance) =>
+        {
+            Assert.AreEqual(fixture.Logging.DirectoryPath, instance.DirectoryPath);
+            return false;
+        }, "invalid final policy");
+
+        var error = Assert.ThrowsExactly<OptionsValidationException>(() => builder.Build());
+        StringAssert.Contains(error.Message, "invalid final policy");
+        Assert.AreEqual(0, layout.Initializations);
+        Assert.AreEqual(0, layout.Closures);
     }
 
     [TestMethod]
