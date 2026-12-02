@@ -148,9 +148,9 @@ internal sealed class LoggingFixture : IDisposable
     public ClcLogging Logging { get; }
     public string TodayFile => Path.Combine(Logging.DirectoryPath, $"{Logging.ApplicationName}-{DateTime.Now:yyyy-MM-dd}.log");
 
-    public LoggingFixture(Action<ClcLoggingOptions>? configure = null)
+    public LoggingFixture(Action<ClcLoggingOptions>? configure = null, string applicationName = "test-app")
     {
-        Logging = ClcLogging.CreateForDirectory(Path.Combine(_root, "test-app"), configure);
+        Logging = ClcLogging.CreateForDirectory(Path.Combine(_root, applicationName), configure);
     }
 
     public HostApplicationBuilder Builder(Dictionary<string, string?>? values = null)

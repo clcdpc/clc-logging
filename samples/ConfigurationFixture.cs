@@ -13,10 +13,26 @@ internal static class ConfigurationFixture
             .CreateDelegate<Func<string, string, ClcApplicationPaths>>()(
                 Path.GetFileName(applicationDataDirectory), Path.GetDirectoryName(applicationDataDirectory)!);
 
+    internal static ClcApplicationPaths? InitializeSample(IHostApplicationBuilder builder, string directory)
+    {
+        var paths = Paths(Path.TrimEndingDirectorySeparator(directory));
+        try { Initialize(builder, paths); }
+        catch (IOException ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return null;
+        }
+        return paths;
+    }
+
     internal static void Initialize(IHostApplicationBuilder builder, ClcApplicationPaths paths, string json = "{}", bool bootstrap = false)
     {
         Directory.CreateDirectory(paths.ConfigurationDirectory);
-        File.WriteAllText(paths.ConfigurationFilePath, json);
+        using (var file = new FileStream(paths.ConfigurationFilePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        using (var writer = new StreamWriter(file))
+        {
+            writer.Write(json);
+        }
         var name = Path.GetFileName(paths.ApplicationDataDirectory);
         if (bootstrap)
         {

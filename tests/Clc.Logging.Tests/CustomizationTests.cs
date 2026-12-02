@@ -218,8 +218,8 @@ public sealed class CustomizationTests
         Assert.IsNotNull(file);
         Assert.IsFalse(file.Encoding.GetPreamble().Any());
         Assert.AreEqual(50 * 1024 * 1024L, file.ArchiveAboveSize);
-        Assert.AreEqual(30, file.MaxArchiveDays);
-        Assert.AreEqual(300, file.MaxArchiveFiles);
+        Assert.AreEqual(0, file.MaxArchiveDays);
+        Assert.AreEqual(-1, file.MaxArchiveFiles);
         var logger = configuration.LogFactory.GetLogger("Native.App");
         var yesterday = DateTime.Today.AddDays(-1).AddHours(12);
         logger.Log(new NLog.LogEventInfo(NLog.LogLevel.Info, "Native.App", "yesterday") { TimeStamp = yesterday });

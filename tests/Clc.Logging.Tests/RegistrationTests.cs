@@ -96,6 +96,7 @@ public sealed class RegistrationTests
         var services = builder.Services.ToArray();
         Assert.ThrowsExactly<InvalidOperationException>(() => builder.AddClcLogging());
         CollectionAssert.AreEqual(services, builder.Services.ToArray());
+        File.Delete(fixture.Paths.ConfigurationFilePath); // Remove this test's invalid fixture before retrying.
         ConfigurationFixture.Initialize(builder, fixture.Paths);
         builder.AddClcLogging();
         using var host = builder.Build();

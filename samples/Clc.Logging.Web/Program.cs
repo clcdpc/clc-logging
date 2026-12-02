@@ -2,9 +2,15 @@ using Clc.Configuration;
 using Clc.Logging;
 using Microsoft.Extensions.Logging;
 
+if (args.Length != 1 || !Path.IsPathFullyQualified(args[0]))
+{
+    Console.Error.WriteLine("Usage: Clc.Logging.Web <absolute-application-directory>");
+    return 1;
+}
+
 var builder = WebApplication.CreateBuilder();
-var paths = ConfigurationFixture.Paths(args.Single());
-ConfigurationFixture.Initialize(builder, paths);
+var paths = ConfigurationFixture.InitializeSample(builder, args[0]);
+if (paths is null) { return 1; }
 // Normal startup calls builder.AddClcConfiguration("clc-my-web") first.
 // Existing framework providers remain alongside NLog; plaintext goes to Logs/*.log.
 builder.AddClcLogging();
@@ -30,3 +36,4 @@ await using (var app = builder.Build())
     await app.StopAsync();
 }
 Console.WriteLine("Web package consumer passed.");
+return 0;
