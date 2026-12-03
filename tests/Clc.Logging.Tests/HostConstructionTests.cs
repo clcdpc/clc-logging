@@ -148,13 +148,26 @@ public sealed class HostConstructionTests
     }
 
     [TestMethod]
-    [DataRow(true)]
-    [DataRow(false)]
-    public void ApplicationFactoryControlsFinalHttpPolicy(bool addWildcard)
+    [DataRow(true, "default")]
+    [DataRow(false, "default")]
+    [DataRow(true, "before")]
+    [DataRow(true, "after")]
+    [DataRow(true, "container")]
+    [DataRow(true, "multiple")]
+    public void ApplicationFactoryControlsFinalHttpPolicy(bool addWildcard, string factoryRegistration)
     {
         using var fixture = new LoggingFixture();
         var builder = fixture.Builder();
+        builder.Logging.AddConsole();
+        var registration = ServiceDescriptor.Singleton<ILoggerFactory, LoggerFactory>();
+        if (factoryRegistration is "before" or "multiple") { builder.Services.Add(registration); }
         builder.AddClcLogging(fixture.Logging);
+        if (factoryRegistration is "after" or "multiple") { builder.Services.Add(registration); }
+        if (factoryRegistration == "container")
+        {
+            builder.ConfigureContainer(new DefaultServiceProviderFactory(),
+                services => services.AddSingleton<ILoggerFactory, LoggerFactory>());
+        }
         if (addWildcard)
         {
             builder.Services.AddTransient<IOptionsFactory<LoggerFilterOptions>, WildcardFactory>();
@@ -165,7 +178,19 @@ public sealed class HostConstructionTests
         }
 
         using var host = builder.Build();
-        var client = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("System.Net.Http.HttpClient");
+        var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        Assert.IsFalse(factory is LoggerFactory);
+        // AddLogging supplies its own stock registration before the application's explicit one.
+        // Enumerating the service must use the same effective policy and output as normal resolution.
+        var enumerated = host.Services.GetServices<ILoggerFactory>().Single();
+        Assert.AreSame(factory, enumerated);
+        if (addWildcard)
+        {
+            var enumeratedClient = enumerated.CreateLogger("System.Net.Http.HttpClient");
+            Assert.IsFalse(enumeratedClient.IsEnabled(LogLevel.Critical));
+            enumeratedClient.LogCritical("disabled through enumerated factory");
+        }
+        var client = factory.CreateLogger("System.Net.Http.HttpClient");
         client.LogInformation("below the conventional threshold");
         if (addWildcard) { client.LogCritical("disabled by factory wildcard"); }
         Assert.IsFalse(File.Exists(fixture.TodayFile));

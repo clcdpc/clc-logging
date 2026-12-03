@@ -22,6 +22,7 @@ public sealed class ClcLoggingOptions
 
     /// <summary>Optional policy for caller-owned startup predicate rules during standard Worker and Web host disposal.</summary>
     /// <remarks>Use a side-effect-free callback backed by state that stays valid through disposal.
+    /// The callback may run while services are being disposed and once more as the host detaches.
     /// Return true or false to decide the selected predicate at that level. Return null to defer to the
     /// live predicate on a logging call and to its last recorded decision when the host detaches.
     /// Microsoft category, provider and minimum-level rules still apply.</remarks>

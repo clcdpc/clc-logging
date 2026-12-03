@@ -1,5 +1,6 @@
 using Clc.Configuration;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -55,69 +56,53 @@ public static class ClcLoggingBuilderExtensions
                     {
                         setup.Configure(validation);
                     }
-                    services.AddSingleton(_ => logging);
+                    services.AddSingleton(logging);
                 }
 
-                // Supply the native logger factory with a view of the selected monitor's final policy.
-                // The application's monitor, factory, cache and explicit ILoggerFactory registrations keep their lifetimes.
-                foreach (var descriptor in original.Where(d => !d.IsKeyedService &&
-                    d.ServiceType == typeof(ILoggerFactory) && d.ImplementationType == typeof(LoggerFactory)))
+                services.AddSingleton<HostProviderPolicy>();
+                services.AddSingleton(sp => new HostFilters(sp.GetRequiredService<IOptionsMonitor<LoggerFilterOptions>>(),
+                    logging, owned, sp.GetRequiredService<HostProviderPolicy>()));
+                services.AddSingleton<ILoggerProvider>(sp => logging.CreateHostProvider(sp.GetRequiredService<HostProviderPolicy>()));
+                var host = LastRegistration<IHost>(services);
+                if (host?.ImplementationFactory is not { } createHost || host.Lifetime != ServiceLifetime.Singleton)
                 {
-                    services[services.IndexOf(descriptor)] = ServiceDescriptor.Describe(typeof(ILoggerFactory), sp =>
-                    {
-                        var monitor = new EffectiveFilters(sp.GetRequiredService<IOptionsMonitor<LoggerFilterOptions>>());
-                        return ActivatorUtilities.CreateInstance<LoggerFactory>(sp, monitor);
-                    }, descriptor.Lifetime);
+                    throw new NotSupportedException("Clc.Logging requires a standard Worker or Web host registration.");
                 }
+
                 var timeout = options.FlushTimeout;
-                ClcLogging Owner(IServiceProvider sp) => owned ? sp.GetRequiredService<ClcLogging>() : logging;
-                services.AddSingleton(sp => new HostFilters(Owner(sp),
-                    sp.GetRequiredService<IOptionsMonitor<LoggerFilterOptions>>(), owned).Attach());
-                services.AddSingleton<HostFilterCleanup>();
-                services.AddSingleton<ILoggerProvider>(sp => Owner(sp).CreateProvider());
-
-                // Worker and Web both resolve this singleton as the last service in Build().
-                var host = services.LastOrDefault(d => !d.IsKeyedService && d.ServiceType == typeof(IHost));
-                if (host?.ImplementationFactory is { } createHost)
+                var ownedLogging = owned ? logging : null;
+                var boundary = ServiceDescriptor.Singleton<IHost>(sp =>
                 {
-                    services[services.IndexOf(host)] = ServiceDescriptor.Describe(typeof(IHost), sp =>
+                    HostFilters? filters = null;
+                    try
                     {
-                        HostFilters? filters = null;
-                        try
+                        filters = sp.GetRequiredService<HostFilters>();
+                        var factory = sp.GetRequiredService<ILoggerFactory>();
+                        if (!filters.Connected)
                         {
-                            filters = sp.GetRequiredService<HostFilters>();
-                            if (owned)
-                            {
-                                // Complete native logger-factory validation before opening targets for host constructors.
-                                _ = sp.GetRequiredService<ILoggerFactory>().CreateLogger("Clc.Logging.Startup");
-                                logging.ActivateOwned(targets, timeout);
-                            }
-                            var instance = (IHost)createHost(sp);
-                            // DI disposes in reverse order. Track cleanup after IHostLifetime and before hosted services.
-                            _ = sp.GetRequiredService<HostFilterCleanup>();
-                            return owned ? instance : new CallerHost(instance, filters);
+                            throw new NotSupportedException("Clc.Logging requires the Microsoft LoggerFactory registered as a singleton implementation type on a standard Worker or Web builder.");
                         }
-                        catch (Exception buildFailure)
+                        if (owned)
                         {
-                            try
-                            {
-                                try { filters?.Detach(samplePredicates: false); }
-                                finally { DisposeFailedProvider(sp, owned ? logging : null); }
-                            }
-                            catch (Exception cleanupFailure) { throw new AggregateException(buildFailure, cleanupFailure); }
-                            throw;
+                            // Validate native selection for retained providers before activating the owned targets.
+                            _ = factory.CreateLogger("Clc.Logging.Startup");
+                            logging.ActivateOwned(targets, timeout);
                         }
-                    }, host.Lifetime);
-                }
-                else
-                {
-                    // Custom builders without the native host factory can attach through logging options.
-                    services.AddOptions<LoggerFactoryOptions>().Configure<HostFilterCleanup>((_, _) =>
+                        return new LoggingHost((IHost)createHost(sp), filters, ownedLogging);
+                    }
+                    catch (Exception buildFailure)
                     {
-                        if (owned) { logging.ActivateOwned(targets, timeout); }
-                    });
-                }
+                        var failures = new List<Exception> { buildFailure };
+                        TryCleanup(() => filters?.Detach(), failures);
+                        TryCleanup(() => DisposeFailedProvider(sp), failures);
+                        TryCleanup(() => ownedLogging?.Dispose(), failures);
+                        if (failures.Count > 1) { throw new AggregateException(failures); }
+                        throw;
+                    }
+                });
+                services[services.IndexOf(host)] = boundary;
                 if (!owned) { logging.ActivateCaller(targets, options, RegistrationFilters(services, overrides)); }
+                HostingBuild.Configure(builder, finalServices => ConnectFactory(finalServices, boundary));
             }
             catch
             {
@@ -133,18 +118,47 @@ public static class ClcLoggingBuilderExtensions
     }
 
     // Build is synchronous. Let the failed root release the services it owns, including async-only providers.
-    private static void DisposeFailedProvider(IServiceProvider provider, ClcLogging? owner)
+    private static void DisposeFailedProvider(IServiceProvider provider)
     {
-        try
+        if (provider is IAsyncDisposable asyncRoot) { asyncRoot.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+        else if (provider is IDisposable root) { root.Dispose(); }
+    }
+
+    private static ServiceDescriptor? LastRegistration<T>(IServiceCollection services) =>
+        services.LastOrDefault(d => !d.IsKeyedService && d.ServiceType == typeof(T));
+
+    private static void ConnectFactory(IServiceCollection services, ServiceDescriptor boundary)
+    {
+        if (LastRegistration<IHost>(services) != boundary)
         {
-            if (provider is IAsyncDisposable asyncRoot) { asyncRoot.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
-            else if (provider is IDisposable root) { root.Dispose(); }
+            throw new NotSupportedException("Clc.Logging requires a standard Worker or Web host registration.");
         }
-        finally
+        var factory = LastRegistration<ILoggerFactory>(services);
+        if (factory?.ImplementationType != typeof(LoggerFactory) || factory.Lifetime != ServiceLifetime.Singleton)
         {
-            // A throwing service can prevent the container from reaching the owned logger.
-            owner?.Dispose();
+            throw new NotSupportedException("Clc.Logging requires the Microsoft LoggerFactory registered as a singleton implementation type.");
         }
+        var stockFactories = services.Select((descriptor, index) => (Descriptor: descriptor, Index: index))
+            .Where(entry => !entry.Descriptor.IsKeyedService && entry.Descriptor.ServiceType == typeof(ILoggerFactory) &&
+                entry.Descriptor.ImplementationType == typeof(LoggerFactory)).ToArray();
+        if (stockFactories.Any(entry => entry.Descriptor.Lifetime != ServiceLifetime.Singleton))
+        {
+            throw new NotSupportedException("Clc.Logging requires singleton registrations for Microsoft's LoggerFactory.");
+        }
+
+        // Keep one registration so enumeration cannot resolve an unadapted stock factory.
+        services[stockFactories[^1].Index] = ServiceDescriptor.Singleton<ILoggerFactory>(sp =>
+            sp.GetRequiredService<HostFilters>().CreateFactory(sp));
+        for (var i = stockFactories.Length - 2; i >= 0; i--)
+        {
+            services.RemoveAt(stockFactories[i].Index);
+        }
+    }
+
+    private static void TryCleanup(Action cleanup, List<Exception> failures)
+    {
+        try { cleanup(); }
+        catch (Exception failure) { failures.Add(failure); }
     }
 
     private static IHostApplicationBuilder AddOwned(IHostApplicationBuilder builder, Func<ClcLogging> create)
@@ -258,110 +272,36 @@ public static class ClcLoggingBuilderExtensions
         }
     }
 
-    private sealed class EffectiveFilters(IOptionsMonitor<LoggerFilterOptions> application) : IOptionsMonitor<LoggerFilterOptions>
-    {
-        public LoggerFilterOptions CurrentValue => ClcLoggingOptions.EffectivePolicy(application.CurrentValue);
-        public LoggerFilterOptions Get(string? name) => ForName(application.Get(name), name);
-        public IDisposable? OnChange(Action<LoggerFilterOptions, string?> listener) =>
-            application.OnChange((policy, name) => listener(ForName(policy, name), name));
-
-        private static LoggerFilterOptions ForName(LoggerFilterOptions policy, string? name) =>
-            string.IsNullOrEmpty(name) ? ClcLoggingOptions.EffectivePolicy(policy) : policy;
-    }
-
-    // Keep caller-owned filters independent of the host even if container disposal aborts.
-    private sealed class CallerHost(IHost inner, HostFilters filters) : IHost, IAsyncDisposable
+    // Both Worker and Web delegate to this IHost. The container can reenter it while disposing the root.
+    private sealed class LoggingHost(IHost inner, HostFilters filters, ClcLogging? ownedLogging) : IHost, IAsyncDisposable
     {
         private int _disposed;
         public IServiceProvider Services => inner.Services;
         public Task StartAsync(CancellationToken cancellationToken) => inner.StartAsync(cancellationToken);
         public Task StopAsync(CancellationToken cancellationToken) => inner.StopAsync(cancellationToken);
 
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0) { return; }
-            try
-            {
-                filters.PrepareForDisposal();
-                inner.Dispose();
-            }
-            finally { filters.Detach(samplePredicates: false); }
-        }
+        public void Dispose() => DisposeHostAsync(async: false).AsTask().GetAwaiter().GetResult();
 
-        public async ValueTask DisposeAsync()
+        public ValueTask DisposeAsync() => DisposeHostAsync(async: true);
+
+        private async ValueTask DisposeHostAsync(bool async)
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) { return; }
+            var failures = new List<Exception>();
             try
             {
-                filters.PrepareForDisposal();
-                if (inner is IAsyncDisposable asyncHost) { await asyncHost.DisposeAsync().ConfigureAwait(false); }
+                if (ownedLogging is null) { filters.PrepareForDisposal(); }
+                if (async && inner is IAsyncDisposable asyncHost) { await asyncHost.DisposeAsync().ConfigureAwait(false); }
                 else { inner.Dispose(); }
             }
-            finally { filters.Detach(samplePredicates: false); }
-        }
-    }
-
-    private sealed class HostFilterCleanup(HostFilters filters) : IDisposable
-    {
-        public void Dispose() => filters.OnContainerDisposing();
-    }
-
-    private sealed class HostFilters(ClcLogging logging, IOptionsMonitor<LoggerFilterOptions> monitor, bool owned)
-    {
-        private readonly object _sync = new();
-        private IDisposable? _subscription;
-        private bool _disposed;
-
-        public HostFilters Attach()
-        {
-            try
+            catch (Exception failure) { failures.Add(failure); }
+            finally
             {
-                _subscription = monitor.OnChange((_, name) =>
-                {
-                    if (name == Options.DefaultName) { Refresh(); }
-                });
-                Refresh();
-                return this;
+                TryCleanup(filters.Detach, failures);
+                TryCleanup(() => ownedLogging?.Dispose(), failures);
             }
-            catch
-            {
-                Detach(samplePredicates: false);
-                throw;
-            }
-        }
-
-        private void Refresh()
-        {
-            lock (_sync)
-            {
-                if (!_disposed) { logging.UpdateFilters(ClcLoggingOptions.EffectivePolicy(monitor.CurrentValue), rememberDecisions: !owned); }
-            }
-        }
-
-        // Prepare the fallback while the root can resolve lazy dependencies.
-        public void PrepareForDisposal()
-        {
-            lock (_sync)
-            {
-                if (!_disposed) { logging.PrepareForHostDisposal(); }
-            }
-        }
-
-        public void OnContainerDisposing()
-        {
-            // The outer host freezes explicit policy after all disposers, including IHostLifetime.
-            if (!logging.DefersFilterHandoff) { Detach(samplePredicates: true); }
-        }
-
-        public void Detach(bool samplePredicates)
-        {
-            lock (_sync)
-            {
-                if (_disposed) { return; }
-                _disposed = true;
-                if (!owned) { logging.DetachHostFilters(samplePredicates); }
-            }
-            _subscription?.Dispose();
+            if (failures.Count > 1) { throw new AggregateException(failures); }
+            if (failures.Count == 1) { ExceptionDispatchInfo.Throw(failures[0]); }
         }
     }
 }
