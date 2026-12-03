@@ -52,8 +52,18 @@ jobs:
         shell: bash
         run: bash scripts/check_release_tag.sh "$GITHUB_REF" "$GITHUB_SHA"
 
+      # setup-dotnet's global.json discovery turns latestFeature into a channel install.
+      - name: Read SDK version from global.json
+        id: sdk
+        run: |
+          $version = (Get-Content -LiteralPath global.json -Raw | ConvertFrom-Json).sdk.version
+          if (!$version) { throw 'global.json must specify sdk.version.' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
       - name: Setup .NET
         uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: ${{ steps.sdk.outputs.version }}
 
       - name: Resolve package version for this ref
         id: version
@@ -155,8 +165,17 @@ jobs:
           test -s "Clc.Logging.$PACKAGE_VERSION.nupkg"
           sha256sum --check "Clc.Logging.$PACKAGE_VERSION.nupkg.sha256"
 
+      - name: Read SDK version from global.json
+        id: sdk
+        run: |
+          $version = (Get-Content -LiteralPath global.json -Raw | ConvertFrom-Json).sdk.version
+          if (!$version) { throw 'global.json must specify sdk.version.' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
       - name: Setup .NET
         uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: ${{ steps.sdk.outputs.version }}
 
       - name: Recheck release tag and master before login
         shell: bash
