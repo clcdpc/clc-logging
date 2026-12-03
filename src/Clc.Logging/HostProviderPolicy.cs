@@ -36,6 +36,7 @@ internal sealed class HostProviderPolicy
         var type = provider.GetType();
         var name = type.FullName!;
         var alias = type.GetCustomAttribute<ProviderAliasAttribute>()?.Alias;
+        if (alias is "") { alias = null; }
         // Validate the active policy before the native factory takes ownership of a new provider.
         Volatile.Read(ref _retainedPolicy)?.GetLogger(name, alias, ClcLogging.StartupCategory);
         _providerAliases.AddOrUpdate(name, ImmutableHashSet.Create<string?>(alias), (_, aliases) => aliases.Add(alias));

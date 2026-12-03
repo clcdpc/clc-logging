@@ -460,6 +460,73 @@ public sealed class HostPolicyAndOwnershipTests
             "host retained previous policy", "other providers accepted corrected policy" }, fixture.Messages());
     }
 
+    [TestMethod]
+    public async Task MalformedRetainedProviderReloadDuringBuildKeepsPreviousStartupPolicy()
+    {
+        const string alias = "RetainedBuildProbe";
+        const string defaultRule = "Logging:LogLevel:Default";
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder(new() { [defaultRule] = "Information" });
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        builder.Services.AddSingleton<ILoggerProvider>(_ =>
+        {
+            entered.SetResult();
+            release.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            return CreateAliasedProvider(alias);
+        });
+        builder.AddClcLogging(fixture.Logging);
+        var startup = fixture.Logging.Logger;
+        Assert.IsTrue(startup.IsEnabled(LogLevel.Information));
+        var building = Task.Run(builder.Build);
+        bool enabledAfterReload;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var configuration = (IConfigurationRoot)builder.Configuration;
+            configuration[defaultRule] = "None";
+            configuration["Logging:" + alias + ":LogLevel:*broken*"] = "None";
+            configuration.Reload();
+            enabledAfterReload = startup.IsEnabled(LogLevel.Information);
+        }
+        finally { release.SetResult(); }
+
+        var failure = await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
+        {
+            using var host = await building.WaitAsync(TimeSpan.FromSeconds(10));
+        });
+        StringAssert.Contains(failure.Message, "wildcard");
+        Assert.IsTrue(enabledAfterReload);
+        Assert.IsTrue(startup.IsEnabled(LogLevel.Information));
+        startup.LogInformation("startup retained previous policy after failed build");
+        CollectionAssert.AreEqual(new[] { "startup retained previous policy after failed build" }, fixture.Messages());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void RetainedProviderWithEmptyAliasIgnoresEmptyProviderRule(bool addAfterBuild)
+    {
+        using var fixture = new LoggingFixture();
+        using var retained = new EmptyAliasProvider();
+        var builder = fixture.Builder();
+        if (!addAfterBuild) { builder.Logging.AddProvider(retained); }
+        builder.Services.Configure<LoggerFilterOptions>(options =>
+        {
+            options.MinLevel = LogLevel.None;
+            options.Rules.Add(new LoggerFilterRule(string.Empty, Category, LogLevel.Information, null));
+        });
+        builder.AddClcLogging(fixture.Logging);
+        using var host = builder.Build();
+        var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        if (addAfterBuild) { factory.AddProvider(retained); }
+
+        var logger = factory.CreateLogger(Category);
+        Assert.IsFalse(logger.IsEnabled(LogLevel.Information));
+        logger.LogInformation("empty alias must not enable logging");
+        Assert.AreEqual(0, retained.Events);
+    }
+
     private static (HostApplicationBuilder Builder, FilterMonitor Monitor) PrepareBlockedScopeTest(
         LoggingFixture fixture, BlockingProvider blocking)
     {
@@ -774,6 +841,9 @@ public sealed class HostPolicyAndOwnershipTests
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter) => Events++;
     }
+
+    [ProviderAlias("")]
+    private sealed class EmptyAliasProvider : AliasProbeProvider;
 
     private sealed class ExternalScopeRecorder : ILoggerProvider, ISupportExternalScope, ILogger
     {

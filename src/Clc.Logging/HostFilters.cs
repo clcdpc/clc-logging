@@ -23,6 +23,9 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
 
     public ILoggerFactory CreateFactory(IServiceProvider services)
     {
+        // Discover providers before any policy can be published so validation sees all of them.
+        var providers = services.GetServices<ILoggerProvider>().Select(provider => PrepareProvider(provider, owned: false)).ToArray();
+
         // Subscribe first. A notification that arrives during CurrentValue wins over that initial read.
         _subscription = application.OnChange((policy, _) => Publish(policy));
         var initial = application.CurrentValue;
@@ -31,7 +34,6 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
             if (_current is null) { ApplyStartupPolicy(initial); }
         }
 
-        var providers = services.GetServices<ILoggerProvider>().Select(provider => PrepareProvider(provider, owned: false)).ToArray();
         var options = services.GetService<IOptions<LoggerFactoryOptions>>();
         var scopes = providersPolicy.PrepareExternalScopes(options, services.GetService<IExternalScopeProvider>());
         var factory = new LoggerFactory(providers, this, options, scopes);
