@@ -12,6 +12,7 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
     private readonly object _sync = new();
     private readonly Queue<LoggerFilterOptions> _pending = new();
     private LoggerFilterOptions? _current;
+    private readonly NLogHostPolicy _nlogPolicy = new();
     private Action<LoggerFilterOptions, string?>? _refreshHost;
     private IDisposable? _subscription;
     private bool _connected;
@@ -83,7 +84,7 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
     {
         var effective = ClcLoggingOptions.EffectivePolicy(policy);
         logging.UpdateFilters(effective, rememberDecisions: !owned);
-        _current = effective;
+        _current = _nlogPolicy.Update(effective);
     }
 
     // A reentrant or concurrent notification queues behind the current dispatch without waiting
@@ -129,7 +130,8 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
                 subscription = _subscription;
                 _subscription = null;
             }
-            subscription?.Dispose();
+            try { subscription?.Dispose(); }
+            finally { _nlogPolicy.Dispose(); }
         }
     }
 

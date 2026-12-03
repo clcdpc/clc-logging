@@ -60,7 +60,7 @@ public static class ClcLoggingBuilderExtensions
                 }
 
                 services.AddSingleton(sp => new HostFilters(sp.GetRequiredService<IOptionsMonitor<LoggerFilterOptions>>(), logging, owned));
-                services.AddSingleton<ILoggerProvider>(_ => logging.CreateProvider());
+                services.AddSingleton<ILoggerProvider>(_ => logging.CreateHostProvider());
                 var host = LastRegistration<IHost>(services);
                 if (host?.ImplementationFactory is not { } createHost || host.Lifetime != ServiceLifetime.Singleton)
                 {
@@ -136,8 +136,21 @@ public static class ClcLoggingBuilderExtensions
         {
             throw new NotSupportedException("Clc.Logging requires the Microsoft LoggerFactory registered as a singleton implementation type.");
         }
-        services[services.IndexOf(factory)] = ServiceDescriptor.Singleton<ILoggerFactory>(sp =>
+        var stockFactories = services.Select((descriptor, index) => (Descriptor: descriptor, Index: index))
+            .Where(entry => !entry.Descriptor.IsKeyedService && entry.Descriptor.ServiceType == typeof(ILoggerFactory) &&
+                entry.Descriptor.ImplementationType == typeof(LoggerFactory)).ToArray();
+        if (stockFactories.Any(entry => entry.Descriptor.Lifetime != ServiceLifetime.Singleton))
+        {
+            throw new NotSupportedException("Clc.Logging requires singleton registrations for Microsoft's LoggerFactory.");
+        }
+
+        // Keep one registration so enumeration cannot resolve an unadapted stock factory.
+        services[stockFactories[^1].Index] = ServiceDescriptor.Singleton<ILoggerFactory>(sp =>
             sp.GetRequiredService<HostFilters>().CreateFactory(sp));
+        for (var i = stockFactories.Length - 2; i >= 0; i--)
+        {
+            services.RemoveAt(stockFactories[i].Index);
+        }
     }
 
     private static void TryCleanup(Action cleanup, List<Exception> failures)

@@ -147,28 +147,40 @@ public sealed class HostPolicyAndOwnershipTests
     }
 
     [TestMethod]
-    public async Task CallerRetainsARestrictionPublishedWhileTheNativeFactoryIsBlocked()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task BothLoggersHonorAPolicyPublishedWhileTheNativeFactoryIsBlocked(bool initiallyEnabled)
     {
         using var fixture = new LoggingFixture();
         using var provider = new BlockingProvider();
         var builder = fixture.Builder();
-        var monitor = new FilterMonitor { Read = () => Policy(LogLevel.None) };
+        var monitor = new FilterMonitor { Read = () => Policy(initiallyEnabled ? LogLevel.Information : LogLevel.None) };
         builder.Logging.AddProvider(provider);
         builder.Services.AddSingleton<IOptionsMonitor<LoggerFilterOptions>>(monitor);
         var startup = fixture.Logging.Logger;
         builder.AddClcLogging(fixture.Logging);
         using var host = builder.Build();
         var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        var native = factory.CreateLogger(Category);
+        Assert.AreEqual(initiallyEnabled, native.IsEnabled(LogLevel.Information));
         var creating = Task.Run(() => factory.CreateLogger(BlockingProvider.Category));
         Task? dispatching = null;
         try
         {
             await provider.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            dispatching = Task.Run(() => monitor.Notify(Policy(LogLevel.Information), Options.DefaultName));
-            Assert.IsTrue(SpinWait.SpinUntil(() => startup.IsEnabled(LogLevel.Information), TimeSpan.FromSeconds(10)));
+            dispatching = Task.Run(() => monitor.Notify(Policy(LogLevel.Trace), Options.DefaultName));
+            Assert.IsTrue(SpinWait.SpinUntil(() => startup.IsEnabled(LogLevel.Trace), TimeSpan.FromSeconds(10)));
             Assert.IsFalse(dispatching.IsCompleted);
+            Assert.IsTrue(native.IsEnabled(LogLevel.Trace));
 
+            // The stock factory is still blocked, including when the restrictive notification returns.
             monitor.Notify(Policy(LogLevel.None), Options.DefaultName);
+            Assert.IsFalse(startup.IsEnabled(LogLevel.Information));
+            Assert.IsFalse(native.IsEnabled(LogLevel.Information));
+            startup.LogInformation("disabled startup after the notification");
+            native.LogInformation("disabled host after the notification");
+            Assert.IsFalse(File.Exists(fixture.TodayFile));
+
             await Task.Run(host.Dispose).WaitAsync(TimeSpan.FromSeconds(10));
             Assert.IsFalse(startup.IsEnabled(LogLevel.Information));
             startup.LogInformation("disabled after the queued restriction");

@@ -153,14 +153,16 @@ public sealed class HostConstructionTests
     [DataRow(true, "before")]
     [DataRow(true, "after")]
     [DataRow(true, "container")]
+    [DataRow(true, "multiple")]
     public void ApplicationFactoryControlsFinalHttpPolicy(bool addWildcard, string factoryRegistration)
     {
         using var fixture = new LoggingFixture();
         var builder = fixture.Builder();
         builder.Logging.AddConsole();
-        if (factoryRegistration == "before") { builder.Services.AddSingleton<ILoggerFactory, LoggerFactory>(); }
+        var registration = ServiceDescriptor.Singleton<ILoggerFactory, LoggerFactory>();
+        if (factoryRegistration is "before" or "multiple") { builder.Services.Add(registration); }
         builder.AddClcLogging(fixture.Logging);
-        if (factoryRegistration == "after") { builder.Services.AddSingleton<ILoggerFactory, LoggerFactory>(); }
+        if (factoryRegistration is "after" or "multiple") { builder.Services.Add(registration); }
         if (factoryRegistration == "container")
         {
             builder.ConfigureContainer(new DefaultServiceProviderFactory(),
@@ -178,6 +180,16 @@ public sealed class HostConstructionTests
         using var host = builder.Build();
         var factory = host.Services.GetRequiredService<ILoggerFactory>();
         Assert.IsInstanceOfType<LoggerFactory>(factory);
+        // AddLogging supplies its own stock registration before the application's explicit one.
+        // Enumerating the service must use the same effective policy and output as normal resolution.
+        var enumerated = host.Services.GetServices<ILoggerFactory>().Single();
+        Assert.AreSame(factory, enumerated);
+        if (addWildcard)
+        {
+            var enumeratedClient = enumerated.CreateLogger("System.Net.Http.HttpClient");
+            Assert.IsFalse(enumeratedClient.IsEnabled(LogLevel.Critical));
+            enumeratedClient.LogCritical("disabled through enumerated factory");
+        }
         var client = factory.CreateLogger("System.Net.Http.HttpClient");
         client.LogInformation("below the conventional threshold");
         if (addWildcard) { client.LogCritical("disabled by factory wildcard"); }

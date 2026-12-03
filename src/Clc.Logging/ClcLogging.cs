@@ -2,7 +2,6 @@ using Clc.Configuration;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
 using NLog;
 using NLog.Config;
 using NLog.Extensions.Logging;
@@ -24,7 +23,7 @@ public sealed class ClcLogging : IDisposable
     private readonly Action<ClcLoggingOptions>? _configure;
     private readonly ConditionalWeakTable<Exception, object> _reportedExceptions = new();
     private readonly object _lifetime = new();
-    private readonly StartupFilters _filters = new();
+    private readonly LocalFilterOptions _filters = new();
     private readonly LoggerFactory _startup;
     private StartupPolicy? _startupPolicy;
     private Func<LogLevel, bool?>? _startupTeardownPolicy;
@@ -340,9 +339,16 @@ public sealed class ClcLogging : IDisposable
         return copy;
     }
 
-    internal NLogLoggerProvider CreateProvider() => CreateProvider(_factory);
+    internal NLogLoggerProvider CreateHostProvider() => new HostNLogProvider(ProviderOptions(), _factory);
 
-    private static NLogLoggerProvider CreateProvider(LogFactory factory) => new(new NLogProviderOptions
+    private NLogLoggerProvider CreateProvider() => CreateProvider(_factory);
+
+    private static NLogLoggerProvider CreateProvider(LogFactory factory) => new(ProviderOptions(), factory);
+
+    [ProviderAlias(nameof(HostNLogProvider))]
+    internal sealed class HostNLogProvider(NLogProviderOptions options, LogFactory factory) : NLogLoggerProvider(options, factory);
+
+    private static NLogProviderOptions ProviderOptions() => new()
     {
         IncludeScopes = true,
         CaptureMessageTemplates = true,
@@ -354,7 +360,7 @@ public sealed class ClcLogging : IDisposable
         AutoShutdown = false,
         RegisterServiceProvider = false,
         LoggingConfigurationSectionName = ""
-    }, factory);
+    };
 
     private LoggingConfiguration PrepareTargets(ClcLoggingOptions options, bool bootstrap = false)
     {
@@ -428,23 +434,4 @@ public sealed class ClcLogging : IDisposable
         }
     }
 
-    // One instance-local LoggerFactory subscribes for its entire lifetime. Its cached
-    // loggers are refreshed by Microsoft's own rule selector on each policy change.
-    private sealed class StartupFilters : IOptionsMonitor<LoggerFilterOptions>
-    {
-        private Action<LoggerFilterOptions, string?>? _refresh;
-        public LoggerFilterOptions CurrentValue { get; private set; } = new();
-        public LoggerFilterOptions Get(string? name) => CurrentValue;
-        public IDisposable? OnChange(Action<LoggerFilterOptions, string?> listener)
-        {
-            _refresh = listener;
-            return null;
-        }
-
-        public void Update(LoggerFilterOptions filters)
-        {
-            _refresh?.Invoke(filters, Options.DefaultName);
-            CurrentValue = filters;
-        }
-    }
 }
