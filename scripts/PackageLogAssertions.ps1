@@ -2,7 +2,7 @@ function Read-PackageLogLines($DataDirectory, [datetime]$StartDate, [datetime]$E
     $application = Split-Path $DataDirectory -Leaf
     $logDirectory = Join-Path $DataDirectory 'Logs'
     $logs = @(if (Test-Path -LiteralPath $logDirectory -PathType Container) {
-        Get-ChildItem -LiteralPath $logDirectory -File -Force
+        Get-ChildItem -LiteralPath $logDirectory -File -Force | Where-Object { $_.Name -cne '.clc-logging-writer.lock' }
     })
     if ($logs.Count -eq 0) { throw "Missing conventional logs for $application." }
 
