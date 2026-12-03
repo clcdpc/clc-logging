@@ -32,6 +32,7 @@ try {
         '2026-12-01 23:59:59.400 -05:00 [INFO] Worker - Worker disposed'
     )
     Test-WorkerLogs same-day $beforeMidnight $beforeMidnight @{ $firstFile = $events }
+    Test-WorkerLogs with-writer-lock $beforeMidnight $beforeMidnight @{ $firstFile = $events; '.clc-logging-writer.lock' = 'lock' }
     foreach ($culture in @('th-TH', 'ar-SA')) {
         [cultureinfo]::CurrentCulture = [cultureinfo]::GetCultureInfo($culture)
         Test-WorkerLogs $culture $beforeMidnight $beforeMidnight @{ $firstFile = $events }
@@ -49,6 +50,7 @@ try {
             "Unexpected conventional log filename: $unexpected"
     }
     Test-WorkerLogs missing $beforeMidnight $afterMidnight @{} 'Missing conventional logs for Worker-data.'
+    Test-WorkerLogs lock-only $beforeMidnight $afterMidnight @{ '.clc-logging-writer.lock' = 'lock' } 'Missing conventional logs for Worker-data.'
 }
 finally {
     [cultureinfo]::CurrentCulture = $originalCulture
