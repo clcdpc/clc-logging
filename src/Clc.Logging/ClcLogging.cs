@@ -30,6 +30,7 @@ public sealed class ClcLogging : IDisposable
     private Func<LogLevel, bool?>? _startupTeardownPolicy;
     private bool _disposingHost;
     private bool _hostDetached;
+    private long _decisionRevision;
     private TimeSpan _flushTimeout = TimeSpan.FromSeconds(5);
     private int _disposed;
     private int _registered;
@@ -194,7 +195,7 @@ public sealed class ClcLogging : IDisposable
                 if (selected is { Filter: { } predicate })
                 {
                     var allowed = _startupPolicy is { } previous && SameRule(previous.Rule, selected)
-                        ? previous.Decisions : new bool[(int)LogLevel.None];
+                        ? previous.Decisions : new PredicateDecision[(int)LogLevel.None];
                     policy = new StartupPolicy(filters, selected, allowed);
                     replacement = (provider, category, level) =>
                     {
@@ -202,12 +203,18 @@ public sealed class ClcLogging : IDisposable
                         {
                             var teardownDecision = Volatile.Read(ref _disposingHost) ? _startupTeardownPolicy?.Invoke(level) : null;
                             var enabled = teardownDecision ?? predicate(provider, category, level);
-                            if ((uint)level < allowed.Length) { Volatile.Write(ref allowed[(int)level], enabled); }
+                            lock (_lifetime)
+                            {
+                                if ((uint)level < allowed.Length)
+                                {
+                                    allowed[(int)level] = new PredicateDecision(enabled, ++_decisionRevision);
+                                }
+                            }
                             return enabled;
                         }
                         catch (ObjectDisposedException) when (Volatile.Read(ref _disposingHost))
                         {
-                            return (uint)level < allowed.Length && Volatile.Read(ref allowed[(int)level]);
+                            lock (_lifetime) { return (uint)level < allowed.Length && allowed[(int)level].Enabled; }
                         }
                     };
                 }
@@ -219,7 +226,7 @@ public sealed class ClcLogging : IDisposable
     }
 
     // Marker predicates let Microsoft's selector identify the rule without calling application code.
-    private LoggerFilterRule? SelectStartupPredicate(LoggerFilterOptions filters)
+    private static LoggerFilterRule? SelectStartupPredicate(LoggerFilterOptions filters)
     {
         LoggerFilterRule? selected = null;
         var markers = new LoggerFilterOptions { MinLevel = LogLevel.None, CaptureScopes = false };
@@ -232,8 +239,10 @@ public sealed class ClcLogging : IDisposable
             }));
         }
 
-        // Use a separate provider so native selection leaves the startup provider's scopes intact.
-        using var provider = CreateProvider();
+        // Select against an empty factory so this path never runs application NLog configuration.
+        using var factory = new LogFactory { AutoShutdown = false };
+        factory.Configuration = new LoggingConfiguration(factory);
+        using var provider = CreateProvider(factory);
         using var selector = new LoggerFactory([provider], markers);
         _ = selector.CreateLogger(StartupCategory).IsEnabled(LogLevel.Critical);
         return selected?.Filter is not null ? selected : null;
@@ -263,7 +272,10 @@ public sealed class ClcLogging : IDisposable
             {
                 for (var i = 0; i < sampled.Length; i++)
                 {
-                    if (sampled[i] is { } decision) { Volatile.Write(ref policy.Decisions[i], decision); }
+                    if (sampled[i] is { } decision && policy.Decisions[i].Revision <= decision.Revision)
+                    {
+                        policy.Decisions[i] = new PredicateDecision(decision.Enabled, ++_decisionRevision);
+                    }
                 }
             }
         }
@@ -285,7 +297,9 @@ public sealed class ClcLogging : IDisposable
             var saved = new bool[policy.Decisions.Length];
             for (var i = 0; i < saved.Length; i++)
             {
-                saved[i] = decisions?[i] ?? Volatile.Read(ref policy.Decisions[i]);
+                var recorded = policy.Decisions[i];
+                saved[i] = decisions?[i] is { } decision && recorded.Revision <= decision.Revision
+                    ? decision.Enabled : recorded.Enabled;
             }
             Filter frozen = (_, _, level) => (uint)level < saved.Length && saved[(int)level];
             _filters.Update(MapPredicates(policy.Options, rule => ReferenceEquals(rule, policy.Rule) ? frozen : Deny));
@@ -293,18 +307,27 @@ public sealed class ClcLogging : IDisposable
         }
     }
 
-    private static bool?[] ReadDecisions(Func<LogLevel, bool?> decide)
+    private PredicateDecision?[] ReadDecisions(Func<LogLevel, bool?> decide)
     {
-        var decisions = new bool?[(int)LogLevel.None];
+        var decisions = new PredicateDecision?[(int)LogLevel.None];
         for (var level = LogLevel.Trace; level < LogLevel.None; level++)
         {
-            try { decisions[(int)level] = decide(level); }
+            long revision;
+            lock (_lifetime) { revision = _decisionRevision; }
+            try
+            {
+                if (decide(level) is { } enabled)
+                {
+                    decisions[(int)level] = new PredicateDecision(enabled, revision);
+                }
+            }
             catch (Exception) { /* Keep the last recorded decision if a dependency is unavailable. */ }
         }
         return decisions;
     }
 
-    private sealed record StartupPolicy(LoggerFilterOptions Options, LoggerFilterRule Rule, bool[] Decisions);
+    private readonly record struct PredicateDecision(bool Enabled, long Revision);
+    private sealed record StartupPolicy(LoggerFilterOptions Options, LoggerFilterRule Rule, PredicateDecision[] Decisions);
 
     private static LoggerFilterOptions MapPredicates(LoggerFilterOptions policy, Func<LoggerFilterRule, Filter> map)
     {
@@ -317,7 +340,9 @@ public sealed class ClcLogging : IDisposable
         return copy;
     }
 
-    internal NLogLoggerProvider CreateProvider() => new(new NLogProviderOptions
+    internal NLogLoggerProvider CreateProvider() => CreateProvider(_factory);
+
+    private static NLogLoggerProvider CreateProvider(LogFactory factory) => new(new NLogProviderOptions
     {
         IncludeScopes = true,
         CaptureMessageTemplates = true,
@@ -329,7 +354,7 @@ public sealed class ClcLogging : IDisposable
         AutoShutdown = false,
         RegisterServiceProvider = false,
         LoggingConfigurationSectionName = ""
-    }, _factory);
+    }, factory);
 
     private LoggingConfiguration PrepareTargets(ClcLoggingOptions options, bool bootstrap = false)
     {

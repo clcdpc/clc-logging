@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Primitives;
 using NLog.Extensions.Logging;
@@ -142,6 +143,104 @@ public sealed class HostPolicyAndOwnershipTests
         var startup = fixture.Logging.Logger;
         Assert.IsFalse(startup.IsEnabled(LogLevel.Critical));
         startup.LogCritical("superseded policy must stay disabled");
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+    }
+
+    [TestMethod]
+    public async Task CallerRetainsARestrictionPublishedWhileTheNativeFactoryIsBlocked()
+    {
+        using var fixture = new LoggingFixture();
+        using var provider = new BlockingProvider();
+        var builder = fixture.Builder();
+        var monitor = new FilterMonitor { Read = () => Policy(LogLevel.None) };
+        builder.Logging.AddProvider(provider);
+        builder.Services.AddSingleton<IOptionsMonitor<LoggerFilterOptions>>(monitor);
+        var startup = fixture.Logging.Logger;
+        builder.AddClcLogging(fixture.Logging);
+        using var host = builder.Build();
+        var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        var creating = Task.Run(() => factory.CreateLogger(BlockingProvider.Category));
+        Task? dispatching = null;
+        try
+        {
+            await provider.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            dispatching = Task.Run(() => monitor.Notify(Policy(LogLevel.Information), Options.DefaultName));
+            Assert.IsTrue(SpinWait.SpinUntil(() => startup.IsEnabled(LogLevel.Information), TimeSpan.FromSeconds(10)));
+            Assert.IsFalse(dispatching.IsCompleted);
+
+            monitor.Notify(Policy(LogLevel.None), Options.DefaultName);
+            await Task.Run(host.Dispose).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.IsFalse(startup.IsEnabled(LogLevel.Information));
+            startup.LogInformation("disabled after the queued restriction");
+            Assert.IsFalse(File.Exists(fixture.TodayFile));
+        }
+        finally
+        {
+            provider.Release.SetResult();
+            await creating.WaitAsync(TimeSpan.FromSeconds(10));
+            if (dispatching is not null) { await dispatching.WaitAsync(TimeSpan.FromSeconds(10)); }
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task LiveDenialTakesPrecedenceOverAnEarlierShutdownSample(bool explicitPolicy)
+    {
+        var sampled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allow = true;
+        bool Decide(LogLevel level)
+        {
+            if (level == LogLevel.Warning)
+            {
+                sampled.TrySetResult();
+                resume.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            }
+            return Volatile.Read(ref allow);
+        }
+
+        using var fixture = new LoggingFixture(options =>
+        {
+            if (explicitPolicy) { options.StartupTeardownPolicy = level => Decide(level); }
+        });
+        var builder = fixture.Builder();
+        builder.AddClcLogging(fixture.Logging);
+        builder.Logging.AddFilter(Category, level => explicitPolicy || Decide(level));
+        using var host = builder.Build();
+        var startup = fixture.Logging.Logger;
+        var shuttingDown = Task.Run(host.Dispose);
+        try
+        {
+            await sampled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Volatile.Write(ref allow, false);
+            Assert.IsFalse(startup.IsEnabled(LogLevel.Information));
+        }
+        finally
+        {
+            resume.SetResult();
+            await shuttingDown.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        Assert.IsFalse(startup.IsEnabled(LogLevel.Information));
+        startup.LogInformation("disabled by the newer live decision");
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+    }
+
+    [TestMethod]
+    public void CallerRetainsTheFinalFilterWhenNativeFactoryConstructionFails()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var startup = fixture.Logging.Logger;
+        builder.AddClcLogging(fixture.Logging);
+        builder.Logging.AddFilter(Category, LogLevel.None);
+        builder.Services.Configure<LoggerFactoryOptions>(options =>
+            options.ActivityTrackingOptions = (ActivityTrackingOptions)int.MaxValue);
+
+        Assert.ThrowsExactly<ArgumentException>(() => builder.Build());
+        Assert.IsFalse(startup.IsEnabled(LogLevel.Information));
+        startup.LogInformation("disabled after failed factory construction");
         Assert.IsFalse(File.Exists(fixture.TodayFile));
     }
 
@@ -308,6 +407,25 @@ public sealed class HostPolicyAndOwnershipTests
             using var previous = Interlocked.Exchange(ref _next, new CancellationTokenSource());
             previous.Cancel();
         }
+    }
+
+    private sealed class BlockingProvider : ILoggerProvider
+    {
+        public const string Category = "BlockNativeFactory";
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public ILogger CreateLogger(string category)
+        {
+            if (category == Category)
+            {
+                Entered.SetResult();
+                Release.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            }
+            return NullLogger.Instance;
+        }
+
+        public void Dispose() { }
     }
 
     private sealed class FilterMonitor : IOptionsMonitor<LoggerFilterOptions>

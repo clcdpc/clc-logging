@@ -152,6 +152,7 @@ public sealed class HostConstructionTests
     [DataRow(false, "default")]
     [DataRow(true, "before")]
     [DataRow(true, "after")]
+    [DataRow(true, "container")]
     public void ApplicationFactoryControlsFinalHttpPolicy(bool addWildcard, string factoryRegistration)
     {
         using var fixture = new LoggingFixture();
@@ -160,6 +161,11 @@ public sealed class HostConstructionTests
         if (factoryRegistration == "before") { builder.Services.AddSingleton<ILoggerFactory, LoggerFactory>(); }
         builder.AddClcLogging(fixture.Logging);
         if (factoryRegistration == "after") { builder.Services.AddSingleton<ILoggerFactory, LoggerFactory>(); }
+        if (factoryRegistration == "container")
+        {
+            builder.ConfigureContainer(new DefaultServiceProviderFactory(),
+                services => services.AddSingleton<ILoggerFactory, LoggerFactory>());
+        }
         if (addWildcard)
         {
             builder.Services.AddTransient<IOptionsFactory<LoggerFilterOptions>, WildcardFactory>();

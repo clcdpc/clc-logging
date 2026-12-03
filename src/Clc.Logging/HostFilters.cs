@@ -25,7 +25,10 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
         // Subscribe first. A notification that arrives during CurrentValue wins over that initial read.
         _subscription = application.OnChange((policy, _) => Publish(policy));
         var initial = application.CurrentValue;
-        lock (_sync) { _current ??= ClcLoggingOptions.EffectivePolicy(initial); }
+        lock (_sync)
+        {
+            if (_current is null) { ApplyStartupPolicy(initial); }
+        }
 
         var factory = ActivatorUtilities.CreateInstance<LoggerFactory>(services, this);
         try
@@ -65,13 +68,22 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
         lock (_sync)
         {
             if (_closed) { return; }
-            _current = ClcLoggingOptions.EffectivePolicy(policy);
+            ApplyStartupPolicy(policy);
             if (!_connected) { return; }
-            _pending.Enqueue(_current);
+            _pending.Enqueue(_current!);
             if (_dispatching) { return; }
             _dispatching = true;
         }
         Drain();
+    }
+
+    // Startup selection uses only package providers. Apply it in publication order so
+    // detachment can retain the latest policy even when a host provider stalls dispatch.
+    private void ApplyStartupPolicy(LoggerFilterOptions policy)
+    {
+        var effective = ClcLoggingOptions.EffectivePolicy(policy);
+        logging.UpdateFilters(effective, rememberDecisions: !owned);
+        _current = effective;
     }
 
     // A reentrant or concurrent notification queues behind the current dispatch without waiting
@@ -90,7 +102,6 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
             }
             try
             {
-                logging.UpdateFilters(change, rememberDecisions: !owned);
                 refreshHost?.Invoke(change, Options.DefaultName);
             }
             catch (Exception error) { failure ??= error; }
