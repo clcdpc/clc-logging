@@ -31,9 +31,10 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
             if (_current is null) { ApplyStartupPolicy(initial); }
         }
 
-        var providers = services.GetServices<ILoggerProvider>();
-        providersPolicy.SetProviders(providers);
-        var factory = ActivatorUtilities.CreateInstance<LoggerFactory>(services, this, providers);
+        var providers = providersPolicy.PrepareProviders(services.GetServices<ILoggerProvider>());
+        var options = services.GetService<IOptions<LoggerFactoryOptions>>();
+        var scopes = providersPolicy.PrepareExternalScopes(providers, options, services.GetService<IExternalScopeProvider>());
+        var factory = new LoggerFactory(providers, this, options, scopes);
         try
         {
             lock (_sync)
@@ -105,7 +106,11 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
             }
             try
             {
-                refreshHost?.Invoke(change, Options.DefaultName);
+                if (refreshHost is not null)
+                {
+                    refreshHost(change, Options.DefaultName);
+                    providersPolicy.MarkApplied(change);
+                }
             }
             catch (Exception error) { failure ??= error; }
         }

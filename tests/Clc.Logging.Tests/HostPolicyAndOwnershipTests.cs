@@ -1,3 +1,5 @@
+using System.Reflection;
+using System.Reflection.Emit;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -252,6 +254,129 @@ public sealed class HostPolicyAndOwnershipTests
             await creating.WaitAsync(TimeSpan.FromSeconds(10));
             if (dispatching is not null) { await dispatching.WaitAsync(TimeSpan.FromSeconds(10)); }
         }
+    }
+
+    [TestMethod]
+    public async Task RetainedNLogScopeObeysARestrictionBeforeNativeRefresh()
+    {
+        using var fixture = new LoggingFixture(options => options.Layout = new SimpleLayout("${message}|${scopeproperty:Context}"));
+        using var sink = new NLog.LogFactory { AutoShutdown = false };
+        sink.Configuration = new NLog.Config.LoggingConfiguration(sink);
+        using var retained = new NLogLoggerProvider(new NLogProviderOptions { IncludeScopes = true }, sink);
+        using var blocking = new BlockingProvider();
+        var (builder, monitor) = PrepareBlockedScopeTest(fixture, blocking);
+        builder.Logging.AddProvider(retained);
+        using var host = builder.Build();
+        var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        var restricted = factory.CreateLogger("NoScope");
+        var allowed = factory.CreateLogger("OtherCategory");
+        Assert.IsTrue(restricted.IsEnabled(LogLevel.Information));
+
+        await WithBlockedNativeRefresh(blocking, factory, fixture.Logging.Logger, monitor, () =>
+        {
+            var policy = new LoggerFilterOptions { MinLevel = LogLevel.Information };
+            policy.Rules.Add(new LoggerFilterRule(null, "NoScope", LogLevel.None, null));
+            monitor.Notify(policy, Options.DefaultName);
+            Assert.IsFalse(restricted.IsEnabled(LogLevel.Information));
+            using var scope = restricted.BeginScope(new Dictionary<string, object?> { ["Context"] = "denied scope" });
+            allowed.LogInformation("during refresh");
+        });
+
+        Assert.AreEqual("during refresh|", fixture.Lines().Single());
+    }
+
+    [TestMethod]
+    public async Task ExternalScopeCaptureCanBeDisabledBeforeNativeRefresh()
+    {
+        using var fixture = new LoggingFixture();
+        using var retained = new ExternalScopeRecorder();
+        using var blocking = new BlockingProvider();
+        var (builder, monitor) = PrepareBlockedScopeTest(fixture, blocking);
+        builder.Logging.AddProvider(retained);
+        using var host = builder.Build();
+        var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        var logger = factory.CreateLogger("ExternalScopes");
+        using (logger.BeginScope("captured"))
+        {
+            logger.LogInformation("before");
+            Assert.AreEqual("captured", retained.RecordedScope);
+        }
+
+        await WithBlockedNativeRefresh(blocking, factory, fixture.Logging.Logger, monitor, () =>
+        {
+            monitor.Notify(new LoggerFilterOptions { MinLevel = LogLevel.Information, CaptureScopes = false }, Options.DefaultName);
+            using var scope = logger.BeginScope("disabled");
+            logger.LogInformation("during refresh");
+            Assert.IsNull(retained.RecordedScope);
+        });
+    }
+
+    [TestMethod]
+    public async Task AmbiguousProviderAliasesFailClosedUntilTheNativeRefresh()
+    {
+        using var fixture = new LoggingFixture();
+        using var allowed = CreateAliasedProvider("AllowedProbe");
+        using var denied = CreateAliasedProvider("DeniedProbe");
+        using var blocking = new BlockingProvider();
+        var (builder, monitor) = PrepareBlockedScopeTest(fixture, blocking);
+        builder.Logging.AddProvider(allowed).AddProvider(denied);
+        using var host = builder.Build();
+        var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        var logger = factory.CreateLogger("AliasSelection");
+
+        await WithBlockedNativeRefresh(blocking, factory, fixture.Logging.Logger, monitor, () =>
+        {
+            var policy = new LoggerFilterOptions { MinLevel = LogLevel.Information };
+            policy.Rules.Add(new LoggerFilterRule("DeniedProbe", "AliasSelection", LogLevel.None, null));
+            monitor.Notify(policy, Options.DefaultName);
+            logger.LogInformation("during refresh");
+            Assert.AreEqual(0, allowed.Events);
+            Assert.AreEqual(0, denied.Events);
+        });
+
+        logger.LogInformation("after refresh");
+        Assert.AreEqual(1, allowed.Events);
+        Assert.AreEqual(0, denied.Events);
+    }
+
+    private static (HostApplicationBuilder Builder, FilterMonitor Monitor) PrepareBlockedScopeTest(
+        LoggingFixture fixture, BlockingProvider blocking)
+    {
+        var builder = fixture.Builder();
+        var monitor = new FilterMonitor { Read = () => new LoggerFilterOptions { MinLevel = LogLevel.Information } };
+        builder.Logging.AddProvider(blocking);
+        builder.Services.AddSingleton<IOptionsMonitor<LoggerFilterOptions>>(monitor);
+        builder.AddClcLogging(fixture.Logging);
+        return (builder, monitor);
+    }
+
+    private static async Task WithBlockedNativeRefresh(BlockingProvider blocking, ILoggerFactory factory, ILogger startup,
+        FilterMonitor monitor, Action afterBlock)
+    {
+        var creating = Task.Run(() => factory.CreateLogger(BlockingProvider.Category));
+        Task? dispatching = null;
+        try
+        {
+            await blocking.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            dispatching = Task.Run(() => monitor.Notify(new LoggerFilterOptions { MinLevel = LogLevel.Trace }, Options.DefaultName));
+            Assert.IsTrue(SpinWait.SpinUntil(() => startup.IsEnabled(LogLevel.Trace), TimeSpan.FromSeconds(10)));
+            Assert.IsFalse(dispatching.IsCompleted);
+            afterBlock();
+        }
+        finally
+        {
+            blocking.Release.SetResult();
+            await creating.WaitAsync(TimeSpan.FromSeconds(10));
+            if (dispatching is not null) { await dispatching.WaitAsync(TimeSpan.FromSeconds(10)); }
+        }
+    }
+
+    private static AliasProbeProvider CreateAliasedProvider(string alias)
+    {
+        var assembly = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName(alias), AssemblyBuilderAccess.Run);
+        var type = assembly.DefineDynamicModule(alias).DefineType("Probe.SameName", TypeAttributes.Public, typeof(AliasProbeProvider));
+        type.SetCustomAttribute(new CustomAttributeBuilder(typeof(ProviderAliasAttribute).GetConstructor([typeof(string)])!, [alias]));
+        return (AliasProbeProvider)Activator.CreateInstance(type.CreateType()!)!;
     }
 
     [TestMethod]
@@ -510,6 +635,35 @@ public sealed class HostPolicyAndOwnershipTests
             public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
             public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
                 Func<TState, Exception?, string> formatter) => provider.Events++;
+        }
+    }
+
+    public class AliasProbeProvider : ILoggerProvider, ILogger
+    {
+        public int Events { get; private set; }
+        public ILogger CreateLogger(string categoryName) => this;
+        public void Dispose() { }
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => Events++;
+    }
+
+    private sealed class ExternalScopeRecorder : ILoggerProvider, ISupportExternalScope, ILogger
+    {
+        private IExternalScopeProvider? _scopes;
+        public string? RecordedScope { get; private set; }
+        public void SetScopeProvider(IExternalScopeProvider scopeProvider) => _scopes = scopeProvider;
+        public ILogger CreateLogger(string categoryName) => this;
+        public void Dispose() { }
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            RecordedScope = null;
+            _scopes?.ForEachScope((scope, recorder) => recorder.RecordedScope = scope as string, this);
         }
     }
 
