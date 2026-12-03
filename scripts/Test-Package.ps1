@@ -2,6 +2,7 @@ param([string]$PackageVersion)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'PackageLogAssertions.ps1')
 $repository = Split-Path $PSScriptRoot -Parent
 if (!$PackageVersion) {
     $PackageVersion = dotnet msbuild (Join-Path $repository 'src/Clc.Logging/Clc.Logging.csproj') -getProperty:PackageVersion
@@ -153,30 +154,18 @@ try {
         if ($LASTEXITCODE -eq 0 -or !$failure.Contains($configPath) -or (Get-FileHash -LiteralPath $configPath).Hash -ne $originalHash) {
             throw "$kind did not safely refuse the existing configuration: $failure"
         }
+        $startDate = [datetime]::Today
         & $sampleHost $assembly $dataDirectory
+        $endDate = [datetime]::Today
         if ($LASTEXITCODE -ne 0) { throw "$kind package consumer failed." }
-        $logs = @(Get-ChildItem -LiteralPath (Join-Path $dataDirectory 'Logs') -Filter '*.log')
-        $expectedFilename = "$kind-data-$(Get-Date -Format yyyy-MM-dd).log"
-        if ($logs.Count -ne 1 -or $logs[0].Name -cne $expectedFilename) { throw "$kind conventional log filename is incorrect." }
-        $lines = @($logs | Get-Content)
-        $expectedMessage = if ($kind -eq 'Worker') { 'Worker - Worker processed 3' } else { 'Web.Sample - Web served 1' }
-        $pattern = '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} [+-]\d{2}:\d{2} \[INFO\] ' + [regex]::Escape($expectedMessage) + '$'
-        $events = @($lines | Where-Object { $_ -cmatch $pattern })
-        if ($events.Count -ne 1) { throw "$kind expected one plaintext application event, found $($events.Count)." }
-        if (@($lines | Where-Object { $_ -match '^\{' }).Count -ne 0) { throw "$kind emitted JSON instead of plaintext." }
-        if (@($lines | Where-Object { $_ -match '\[INFO\] Microsoft.Hosting.Lifetime - Application started' }).Count -ne 1) {
-            throw "$kind Microsoft hosting integration event was lost."
-        }
-        if (@($lines | Where-Object { $_ -match 'Microsoft.Hosting.Lifetime - Application is shutting down' }).Count -ne 1) {
-            throw "$kind shutdown event was lost."
-        }
+        Assert-PlaintextPackageLogs $kind $dataDirectory $startDate $endDate
         if ($kind -eq 'Worker') {
-            if (@($lines | Where-Object { $_ -match 'Worker - Worker disposed$' }).Count -ne 1) { throw 'Worker disposal event was lost.' }
             $customDirectory = Join-Path $run 'Worker-custom-data'
+            $startDate = [datetime]::Today
             & $baseHost $assembly $customDirectory --custom-layout
+            $endDate = [datetime]::Today
             if ($LASTEXITCODE -ne 0) { throw 'Custom-layout Worker package consumer failed.' }
-            $customLogs = @(Get-ChildItem -LiteralPath (Join-Path $customDirectory 'Logs') -Filter '*.log')
-            $customLines = @($customLogs | Get-Content)
+            $customLines = @(Read-PackageLogLines $customDirectory $startDate $endDate)
             if ('Info | Worker | Worker processed 3 | 10 | worker-smoke' -cnotin $customLines) {
                 throw 'Package-backed native layout did not preserve formatting, structured properties and scopes.'
             }

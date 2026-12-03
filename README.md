@@ -231,6 +231,8 @@ On a tag push, both matrix runners check out the event SHA with full history. Be
 
 Publication requires a push that creates a version tag and successful Windows and Linux builds. The publish job downloads the verified Linux package from the same workflow run and checks its SHA-256 sidecar. Immediately before `NuGet/login@v1`, including on a publish-only retry, it fetches the tag and `master` again and repeats admission against the original event SHA. Only this job uses `nuget-production` and receives `id-token: write`. Pull requests and ordinary `master` pushes run CI only.
 
+NuGet publication fails if the package version already exists, including when prerelease labels differ only by case. Investigate the published version and the earlier publication result before attempting another release.
+
 ### Administrator checklist
 
 GitHub runs the workflow from the tagged revision. Someone allowed to create a release tag could point it at a modified workflow that omits admission. Tag creation is therefore a release authorization decision. Release actors should select reviewed commits containing the admission workflow, including for historical releases.
