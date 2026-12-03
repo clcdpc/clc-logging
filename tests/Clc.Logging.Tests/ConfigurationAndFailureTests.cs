@@ -186,6 +186,36 @@ public sealed class ConfigurationAndFailureTests
     }
 
     [TestMethod]
+    public void DirectNativeFileRuleKeepsWriterLeaseAndStderrFallback()
+    {
+        static void Configure(ClcLoggingOptions options) => options.ConfigureNLog = configuration =>
+        {
+            var file = configuration.FindTargetByName<NLog.Targets.FileTarget>("file")!;
+            configuration.LoggingRules.Clear();
+            configuration.AddRule(NLog.LogLevel.Trace, NLog.LogLevel.Fatal, file);
+        };
+
+        using var capture = new ErrorCapture();
+        using var fixture = new LoggingFixture(Configure);
+        using var firstHost = fixture.Build();
+        fixture.Logging.Logger.LogInformation("first");
+
+        using var second = ClcLogging.CreateForDirectory(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!, Configure);
+        var builder = fixture.Builder();
+        builder.AddClcLogging(second);
+        using var secondHost = builder.Build();
+        second.Logger.LogInformation("during overlap");
+        StringAssert.EndsWith(capture.Lines().Single(), " - during overlap");
+        fixture.Logging.Logger.LogInformation("still first");
+
+        firstHost.Dispose();
+        fixture.Logging.Dispose();
+        second.Logger.LogInformation("second");
+        CollectionAssert.AreEqual(new[] { "first", "still first", "second" }, fixture.Messages());
+        Assert.AreEqual(1, capture.Lines().Length);
+    }
+
+    [TestMethod]
     public void DailyRolloverKeepsTheWriterLease()
     {
         NLog.Config.LoggingConfiguration? configuration = null;

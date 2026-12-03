@@ -337,10 +337,11 @@ public sealed class ClcLogging : IDisposable
         };
         configuration.AddTarget(stderr);
         Target target = stderr;
+        FileTarget? file = null;
         if (!bootstrap && options.File.Enabled)
         {
             var retention = new FileRetention(DirectoryPath, ApplicationName);
-            var file = new FileTarget(retention)
+            file = new FileTarget(retention)
             {
                 Name = "file",
                 FileName = ConventionalFileName(),
@@ -367,6 +368,16 @@ public sealed class ClcLogging : IDisposable
         }
         configuration.AddRule(NLog.LogLevel.Trace, NLog.LogLevel.Fatal, target);
         if (!bootstrap) { options.ConfigureNLog?.Invoke(configuration); }
+        if (file is not null)
+        {
+            foreach (var rule in configuration.LoggingRules)
+            {
+                for (var i = 0; i < rule.Targets.Count; i++)
+                {
+                    if (ReferenceEquals(rule.Targets[i], file)) { rule.Targets[i] = target; }
+                }
+            }
+        }
         return configuration;
     }
 

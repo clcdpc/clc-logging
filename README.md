@@ -95,7 +95,7 @@ builder.AddClcLogging(options =>
 });
 ```
 
-Conventional named targets are `file`, `stderr` and, when files are enabled, `file-with-stderr-fallback`. The default rule accepts Trace through Fatal, with normal `ILogger` filtering applied first. Native rules may further restrict or reroute those events. Route conventional file events through `file-with-stderr-fallback` to retain the writer lease and stderr fallback; rules aimed directly at `file` bypass both. Removing a target's name alone does not remove references from native wrapper/rule collections; update those references too. To use only custom targets, clear conventional rules and add your own. `File.Enabled = false` does not prevent custom targets from working. Changes stay in this instance's `LogFactory`; the package never sets process-global `LogManager.Configuration`.
+Conventional named targets are `file`, `stderr` and, when files are enabled, `file-with-stderr-fallback`. The default rule accepts Trace through Fatal, with normal `ILogger` filtering applied first. Native rules may further restrict or reroute those events. Direct rules targeting the conventional `file` are routed through `file-with-stderr-fallback` after `ConfigureNLog` returns, preserving the writer lease and stderr fallback. Removing a target's name alone does not remove references from native wrapper/rule collections; update those references too. To use only custom targets, clear conventional rules and add your own. `File.Enabled = false` does not prevent custom targets from working. Changes stay in this instance's `LogFactory`; the package never sets process-global `LogManager.Configuration`.
 
 ## Providers and filters
 

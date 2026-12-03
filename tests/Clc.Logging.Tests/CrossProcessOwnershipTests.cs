@@ -17,8 +17,16 @@ public sealed class CrossProcessOwnershipTests
         var stderrEvents = new List<string>();
 
         first.Write("evt-first");
+        var canaries = Enumerable.Range(1, 21).Select(i =>
+            Path.Combine(fixture.Logging.DirectoryPath, $"test-app-2000-01-01.{i:000}.log")).ToArray();
+        foreach (var path in canaries) { File.WriteAllText(path, "canary"); }
+        var before = Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log").ToDictionary(path => path, ReadBytes);
         second.Write("evt-overlap-1");
         stderrEvents.Add("evt-overlap-1");
+        CollectionAssert.AreEquivalent(before.Keys.ToArray(), Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log"));
+        foreach (var (path, bytes) in before) { CollectionAssert.AreEqual(bytes, ReadBytes(path), path); }
+        foreach (var path in canaries) { File.Delete(path); }
+
         for (var i = 0; i < 4; i++)
         {
             var message = $"evt-roll-{i}-" + new string('x', 700);
@@ -28,15 +36,11 @@ public sealed class CrossProcessOwnershipTests
         fileEvents.Insert(0, "evt-first");
         Assert.IsTrue(Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log").Length > 1);
 
-        var canaries = Enumerable.Range(1, 21).Select(i =>
-            Path.Combine(fixture.Logging.DirectoryPath, $"test-app-2000-01-01.{i:000}.log")).ToArray();
-        foreach (var path in canaries) { File.WriteAllText(path, "canary"); }
-        var before = Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log").ToDictionary(path => path, ReadBytes);
+        before = Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log").ToDictionary(path => path, ReadBytes);
         second.Write("evt-overlap-2");
         stderrEvents.Add("evt-overlap-2");
         CollectionAssert.AreEquivalent(before.Keys.ToArray(), Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log"));
         foreach (var (path, bytes) in before) { CollectionAssert.AreEqual(bytes, ReadBytes(path), path); }
-        foreach (var path in canaries) { File.Delete(path); }
 
         Assert.AreEqual(string.Empty, first.Exit());
         Assert.IsTrue(File.Exists(Path.Combine(fixture.Logging.DirectoryPath, ".clc-logging-writer.lock")));
