@@ -59,8 +59,10 @@ public static class ClcLoggingBuilderExtensions
                     services.AddSingleton(logging);
                 }
 
-                services.AddSingleton(sp => new HostFilters(sp.GetRequiredService<IOptionsMonitor<LoggerFilterOptions>>(), logging, owned));
-                services.AddSingleton<ILoggerProvider>(_ => logging.CreateHostProvider());
+                services.AddSingleton<HostProviderPolicy>();
+                services.AddSingleton(sp => new HostFilters(sp.GetRequiredService<IOptionsMonitor<LoggerFilterOptions>>(),
+                    logging, owned, sp.GetRequiredService<HostProviderPolicy>()));
+                services.AddSingleton<ILoggerProvider>(sp => logging.CreateHostProvider(sp.GetRequiredService<HostProviderPolicy>()));
                 var host = LastRegistration<IHost>(services);
                 if (host?.ImplementationFactory is not { } createHost || host.Lifetime != ServiceLifetime.Singleton)
                 {

@@ -197,6 +197,66 @@ public sealed class HostPolicyAndOwnershipTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
+    public async Task RetainedProviderHonorsARestrictionWhileNativeRefreshIsBlocked(bool reloadFromProvider)
+    {
+        using var fixture = new LoggingFixture();
+        using var provider = new BlockingProvider(record: true);
+        var builder = fixture.Builder();
+        var monitor = new FilterMonitor { Read = () => new LoggerFilterOptions { MinLevel = LogLevel.Information } };
+        builder.Logging.AddProvider(provider);
+        builder.Services.AddSingleton<IOptionsMonitor<LoggerFilterOptions>>(monitor);
+        builder.AddClcLogging(fixture.Logging);
+        using var host = builder.Build();
+        var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        var restricted = factory.CreateLogger(Category);
+        var permitted = factory.CreateLogger("Permitted");
+        var startup = fixture.Logging.Logger;
+        Assert.IsTrue(restricted.IsEnabled(LogLevel.Information));
+
+        var creating = Task.Run(() => factory.CreateLogger(BlockingProvider.Category));
+        Task? dispatching = null;
+        try
+        {
+            await provider.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            dispatching = Task.Run(() => monitor.Notify(new LoggerFilterOptions { MinLevel = LogLevel.Trace }, Options.DefaultName));
+            Assert.IsTrue(SpinWait.SpinUntil(() => startup.IsEnabled(LogLevel.Trace), TimeSpan.FromSeconds(10)));
+            Assert.IsFalse(dispatching.IsCompleted);
+
+            void PublishRestriction()
+            {
+                var policy = new LoggerFilterOptions { MinLevel = LogLevel.None };
+                policy.Rules.Add(new LoggerFilterRule(BlockingProvider.Alias, "Permitted", LogLevel.Information,
+                    (name, _, _) => name == typeof(BlockingProvider).FullName));
+                monitor.Notify(policy, Options.DefaultName);
+                Assert.IsFalse(startup.IsEnabled(LogLevel.Information));
+                Assert.IsFalse(restricted.IsEnabled(LogLevel.Information));
+                restricted.LogInformation("disabled retained event");
+                Assert.AreEqual(0, provider.Events);
+                Assert.IsFalse(File.Exists(fixture.TodayFile));
+                Assert.IsTrue(permitted.IsEnabled(LogLevel.Information));
+                permitted.LogInformation("permitted retained event");
+                Assert.AreEqual(1, provider.Events);
+            }
+
+            if (reloadFromProvider)
+            {
+                provider.BeforeReturn = PublishRestriction;
+                provider.Release.SetResult();
+                await creating.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            else { PublishRestriction(); }
+        }
+        finally
+        {
+            provider.Release.TrySetResult();
+            await creating.WaitAsync(TimeSpan.FromSeconds(10));
+            if (dispatching is not null) { await dispatching.WaitAsync(TimeSpan.FromSeconds(10)); }
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
     public async Task LiveDenialTakesPrecedenceOverAnEarlierShutdownSample(bool explicitPolicy)
     {
         var sampled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -421,9 +481,13 @@ public sealed class HostPolicyAndOwnershipTests
         }
     }
 
-    private sealed class BlockingProvider : ILoggerProvider
+    [ProviderAlias(Alias)]
+    private sealed class BlockingProvider(bool record = false) : ILoggerProvider
     {
         public const string Category = "BlockNativeFactory";
+        public const string Alias = "BlockingTestProvider";
+        public int Events { get; private set; }
+        public Action? BeforeReturn { get; set; }
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -433,11 +497,20 @@ public sealed class HostPolicyAndOwnershipTests
             {
                 Entered.SetResult();
                 Release.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+                BeforeReturn?.Invoke();
             }
-            return NullLogger.Instance;
+            return record ? new RecordingLogger(this) : NullLogger.Instance;
         }
 
         public void Dispose() { }
+
+        private sealed class RecordingLogger(BlockingProvider provider) : ILogger
+        {
+            public bool IsEnabled(LogLevel logLevel) => true;
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+                Func<TState, Exception?, string> formatter) => provider.Events++;
+        }
     }
 
     private sealed class FilterMonitor : IOptionsMonitor<LoggerFilterOptions>

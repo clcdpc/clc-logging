@@ -339,14 +339,27 @@ public sealed class ClcLogging : IDisposable
         return copy;
     }
 
-    internal NLogLoggerProvider CreateHostProvider() => new HostNLogProvider(ProviderOptions(), _factory);
+    internal NLogLoggerProvider CreateHostProvider(HostProviderPolicy policy) => new HostNLogProvider(ProviderOptions(), _factory, policy);
 
     private NLogLoggerProvider CreateProvider() => CreateProvider(_factory);
 
     private static NLogLoggerProvider CreateProvider(LogFactory factory) => new(ProviderOptions(), factory);
 
     [ProviderAlias(nameof(HostNLogProvider))]
-    internal sealed class HostNLogProvider(NLogProviderOptions options, LogFactory factory) : NLogLoggerProvider(options, factory);
+    internal sealed class HostNLogProvider(NLogProviderOptions options, LogFactory factory, HostProviderPolicy policy)
+        : NLogLoggerProvider(options, factory), ILoggerProvider
+    {
+        ILogger ILoggerProvider.CreateLogger(string categoryName) => new ScopedLogger(base.CreateLogger(categoryName), policy, categoryName);
+
+        private sealed class ScopedLogger(ILogger logger, HostProviderPolicy policy, string category) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull =>
+                policy.GetNLogLogger(category)?.BeginScope(state);
+            public bool IsEnabled(LogLevel logLevel) => logger.IsEnabled(logLevel);
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+                Func<TState, Exception?, string> formatter) => logger.Log(logLevel, eventId, state, exception, formatter);
+        }
+    }
 
     private static NLogProviderOptions ProviderOptions() => new()
     {

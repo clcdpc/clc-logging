@@ -6,13 +6,13 @@ using Microsoft.Extensions.Options;
 namespace Clc.Logging;
 
 // Private monitor for the native factory. The application's monitor remains the public DI service.
-internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> application, ClcLogging logging, bool owned)
+internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> application, ClcLogging logging, bool owned,
+    HostProviderPolicy providersPolicy)
     : IOptionsMonitor<LoggerFilterOptions>
 {
     private readonly object _sync = new();
     private readonly Queue<LoggerFilterOptions> _pending = new();
     private LoggerFilterOptions? _current;
-    private readonly NLogHostPolicy _nlogPolicy = new();
     private Action<LoggerFilterOptions, string?>? _refreshHost;
     private IDisposable? _subscription;
     private bool _connected;
@@ -31,7 +31,9 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
             if (_current is null) { ApplyStartupPolicy(initial); }
         }
 
-        var factory = ActivatorUtilities.CreateInstance<LoggerFactory>(services, this);
+        var providers = services.GetServices<ILoggerProvider>();
+        providersPolicy.SetProviders(providers);
+        var factory = ActivatorUtilities.CreateInstance<LoggerFactory>(services, this, providers);
         try
         {
             lock (_sync)
@@ -84,7 +86,7 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
     {
         var effective = ClcLoggingOptions.EffectivePolicy(policy);
         logging.UpdateFilters(effective, rememberDecisions: !owned);
-        _current = _nlogPolicy.Update(effective);
+        _current = providersPolicy.Update(effective);
     }
 
     // A reentrant or concurrent notification queues behind the current dispatch without waiting
@@ -131,7 +133,7 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
                 _subscription = null;
             }
             try { subscription?.Dispose(); }
-            finally { _nlogPolicy.Dispose(); }
+            finally { providersPolicy.Close(); }
         }
     }
 

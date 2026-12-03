@@ -73,6 +73,30 @@ public sealed class CustomizationTests
     }
 
     [TestMethod]
+    public void ScopeFromDisabledCategoryDoesNotEnterAnotherCategorysEvent()
+    {
+        using var fixture = new LoggingFixture(options => options.Layout = new SimpleLayout("${message}|${scopeproperty:Context}"));
+        var builder = fixture.Builder();
+        builder.AddClcLogging(fixture.Logging);
+        builder.Logging.AddFilter("NoScope", LogLevel.None);
+        using var host = builder.Build();
+        var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        var disabled = factory.CreateLogger("NoScope");
+        var allowed = factory.CreateLogger("OtherCategory");
+
+        using (disabled.BeginScope(new Dictionary<string, object?> { ["Context"] = "disabled scope" }))
+        {
+            allowed.LogInformation("cross-category event");
+        }
+        using (allowed.BeginScope(new Dictionary<string, object?> { ["Context"] = "allowed scope" }))
+        {
+            allowed.LogInformation("same-category event");
+        }
+
+        CollectionAssert.AreEqual(new[] { "cross-category event|", "same-category event|allowed scope" }, fixture.Lines());
+    }
+
+    [TestMethod]
     public void CallerOptionsRunAtCreationAndAfterConfigurationAndAdvancedCallbackRunsOnlyOnce()
     {
         var optionsCalls = 0;
