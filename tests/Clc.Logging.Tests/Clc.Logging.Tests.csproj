@@ -7,5 +7,6 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <Compile Include="../../samples/ConfigurationFixture.cs" Link="ConfigurationFixture.cs" />
     <ProjectReference Include="../../src/Clc.Logging/Clc.Logging.csproj" />
+    <ProjectReference Include="../Clc.Logging.TestProcess/Clc.Logging.TestProcess.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 </Project>

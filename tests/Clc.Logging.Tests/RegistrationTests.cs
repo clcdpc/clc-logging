@@ -33,7 +33,7 @@ public sealed class RegistrationTests
             await host.StopAsync();
         }
         Assert.ThrowsExactly<ObjectDisposedException>(() => logging.LogFatal(new InvalidOperationException()));
-        var text = string.Join("\n", Directory.GetFiles(logging.DirectoryPath).Select(File.ReadAllText));
+        var text = string.Join("\n", Directory.GetFiles(logging.DirectoryPath, "*.log").Select(File.ReadAllText));
         StringAssert.Contains(text, "configured event");
         StringAssert.Contains(text, "owned service stopped");
         StringAssert.Contains(text, "owned service disposed");
@@ -59,7 +59,7 @@ public sealed class RegistrationTests
             factory.CreateLogger("Other").LogWarning("hidden event");
         }
         Assert.AreEqual(1, calls);
-        var text = File.ReadAllText(Directory.GetFiles(Path.Combine(fixture.Paths.ApplicationDataDirectory, "Logs")).Single());
+        var text = File.ReadAllText(Directory.GetFiles(Path.Combine(fixture.Paths.ApplicationDataDirectory, "Logs"), "*.log").Single());
         StringAssert.Contains(text, "callback event");
         Assert.IsFalse(text.Contains("hidden event", StringComparison.Ordinal));
     }
@@ -169,7 +169,7 @@ public sealed class RegistrationTests
         {
             supplied.Logger.LogInformation("caller still owns logging");
             supplied.Dispose();
-            StringAssert.Contains(File.ReadAllText(Directory.GetFiles(supplied.DirectoryPath).Single()), "caller still owns logging");
+            StringAssert.Contains(File.ReadAllText(Directory.GetFiles(supplied.DirectoryPath, "*.log").Single()), "caller still owns logging");
         }
         else { Assert.ThrowsExactly<ObjectDisposedException>(() => first.LogFatal(new InvalidOperationException())); }
     }

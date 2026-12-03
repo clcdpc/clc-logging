@@ -108,6 +108,41 @@ public sealed class ConfigurationAndFailureTests
     }
 
     [TestMethod]
+    public void UnavailableWriterLeaseFallsBackAndCanRecover()
+    {
+        using var capture = new ErrorCapture();
+        using var fixture = new LoggingFixture();
+        Directory.CreateDirectory(fixture.Logging.DirectoryPath);
+        var leasePath = Path.Combine(fixture.Logging.DirectoryPath, ".clc-logging-writer.lock");
+        Directory.CreateDirectory(leasePath);
+        using var host = fixture.Build();
+        fixture.Logging.Logger.LogInformation("lease unavailable");
+        StringAssert.EndsWith(capture.Lines().Single(), " - lease unavailable");
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+
+        Directory.Delete(leasePath);
+        fixture.Logging.Logger.LogInformation("lease recovered");
+        CollectionAssert.AreEqual(new[] { "lease recovered" }, fixture.Messages());
+        Assert.AreEqual(1, capture.Lines().Length);
+        Assert.IsTrue(File.Exists(leasePath));
+    }
+
+    [TestMethod]
+    public void IndependentApplicationDirectoriesCanWriteConcurrently()
+    {
+        using var capture = new ErrorCapture();
+        using var first = new LoggingFixture();
+        using var second = new LoggingFixture();
+        using var firstHost = first.Build();
+        using var secondHost = second.Build();
+        first.Logging.Logger.LogInformation("first application");
+        second.Logging.Logger.LogInformation("second application");
+        CollectionAssert.AreEqual(new[] { "first application" }, first.Messages());
+        CollectionAssert.AreEqual(new[] { "second application" }, second.Messages());
+        Assert.AreEqual(0, capture.Lines().Length);
+    }
+
+    [TestMethod]
     public void UnrepresentableLiteralPathFallsBackWithoutWritingToAnotherApplication()
     {
         using var capture = new ErrorCapture();
@@ -134,11 +169,8 @@ public sealed class ConfigurationAndFailureTests
         using var secondHost = builder.Build();
         var logger = secondHost.Services.GetRequiredService<ILogger<ConfigurationAndFailureTests>>();
 
-        if (OperatingSystem.IsWindows())
-        {
-            logger.LogInformation("during overlap");
-            StringAssert.EndsWith(capture.Lines().Single(), " - during overlap");
-        }
+        logger.LogInformation("during overlap");
+        StringAssert.EndsWith(capture.Lines().Single(), " - during overlap");
         fixture.Logging.Logger.LogInformation("still first");
         firstHost.Dispose();
         fixture.Logging.Dispose();
@@ -150,7 +182,88 @@ public sealed class ConfigurationAndFailureTests
         using var reader = new StreamReader(exclusive);
         var lines = reader.ReadToEnd().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
         CollectionAssert.AreEqual(new[] { "first", "still first", "second" }, lines.Select(line => line.Split(" - ").Last()).ToArray());
-        Assert.AreEqual(OperatingSystem.IsWindows() ? 1 : 0, capture.Lines().Length);
+        Assert.AreEqual(1, capture.Lines().Length);
+    }
+
+    [TestMethod]
+    public void DirectNativeFileRuleKeepsWriterLeaseAndStderrFallback()
+    {
+        static void Configure(ClcLoggingOptions options) => options.ConfigureNLog = configuration =>
+        {
+            var file = configuration.FindTargetByName<NLog.Targets.FileTarget>("file")!;
+            configuration.LoggingRules.Clear();
+            configuration.AddRule(NLog.LogLevel.Trace, NLog.LogLevel.Fatal, file);
+        };
+
+        using var capture = new ErrorCapture();
+        using var fixture = new LoggingFixture(Configure);
+        using var firstHost = fixture.Build();
+        fixture.Logging.Logger.LogInformation("first");
+
+        using var second = ClcLogging.CreateForDirectory(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!, Configure);
+        var builder = fixture.Builder();
+        builder.AddClcLogging(second);
+        using var secondHost = builder.Build();
+        second.Logger.LogInformation("during overlap");
+        StringAssert.EndsWith(capture.Lines().Single(), " - during overlap");
+        fixture.Logging.Logger.LogInformation("still first");
+
+        firstHost.Dispose();
+        fixture.Logging.Dispose();
+        second.Logger.LogInformation("second");
+        CollectionAssert.AreEqual(new[] { "first", "still first", "second" }, fixture.Messages());
+        Assert.AreEqual(1, capture.Lines().Length);
+    }
+
+    [TestMethod]
+    public void DailyRolloverKeepsTheWriterLease()
+    {
+        NLog.Config.LoggingConfiguration? configuration = null;
+        using var capture = new ErrorCapture();
+        using var fixture = new LoggingFixture(options => options.ConfigureNLog = value => configuration = value);
+        using var firstHost = fixture.Build();
+        var first = configuration!.LogFactory.GetLogger("App");
+        first.Log(new NLog.LogEventInfo(NLog.LogLevel.Info, "App", "yesterday") { TimeStamp = DateTime.Today.AddDays(-1) });
+        first.Log(new NLog.LogEventInfo(NLog.LogLevel.Info, "App", "today") { TimeStamp = DateTime.Today });
+
+        using var second = ClcLogging.CreateForDirectory(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        var builder = fixture.Builder();
+        builder.AddClcLogging(second);
+        using var secondHost = builder.Build();
+        second.Logger.LogInformation("during daily overlap");
+        first.Info("still first after daily rollover");
+        firstHost.Dispose();
+        fixture.Logging.Dispose();
+        second.Logger.LogInformation("after daily handoff");
+
+        CollectionAssert.AreEquivalent(new[] { "yesterday", "today", "still first after daily rollover", "after daily handoff" }, fixture.Messages());
+        StringAssert.EndsWith(capture.Lines().Single(), " - during daily overlap");
+    }
+
+    [TestMethod]
+    public void ActivationFailureAfterAFileWriteReleasesTheWriterLease()
+    {
+        using var capture = new ErrorCapture();
+        using var fixture = new LoggingFixture(options => options.ConfigureNLog = configuration =>
+        {
+            configuration.LogFactory.ConfigurationChanged += FailAfterWrite;
+            void FailAfterWrite(object? sender, NLog.Config.LoggingConfigurationChangedEventArgs args)
+            {
+                if (args.ActivatedConfiguration != configuration) { return; }
+                configuration.LogFactory.ConfigurationChanged -= FailAfterWrite;
+                configuration.LogFactory.GetLogger("App").Info("written during activation");
+                throw new InvalidOperationException("activation failed");
+            }
+        });
+        var builder = fixture.Builder();
+        Assert.ThrowsExactly<InvalidOperationException>(() => builder.AddClcLogging(fixture.Logging));
+        using var successor = ClcLogging.CreateForDirectory(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!);
+        var nextBuilder = fixture.Builder();
+        nextBuilder.AddClcLogging(successor);
+        using var host = nextBuilder.Build();
+        successor.Logger.LogInformation("after failed activation");
+        CollectionAssert.AreEquivalent(new[] { "written during activation", "after failed activation" }, fixture.Messages());
+        Assert.AreEqual(0, capture.Lines().Length);
     }
 
     [TestMethod]
