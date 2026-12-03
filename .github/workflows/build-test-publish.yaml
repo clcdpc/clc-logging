@@ -22,7 +22,6 @@ env:
   DOTNET_NOLOGO: true
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
-  DOTNET_VERSION: 10.0.303
   BUILD_CONFIGURATION: Release
   PACKAGE_PROJECT: src/Clc.Logging/Clc.Logging.csproj
   PACKAGE_OUTPUT_DIR: artifacts/packages
@@ -55,8 +54,6 @@ jobs:
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
 
       - name: Resolve package version for this ref
         id: version
@@ -75,17 +72,13 @@ jobs:
         shell: bash
         run: bash scripts/test_release_tag.sh
 
-      - name: Check the publish workflow gates
+      - name: Check the publish workflow gates and results
         if: runner.os == 'Linux'
-        shell: ruby {0}
-        run: |
-          require 'yaml'
-          publish = YAML.load_file('.github/workflows/build-test-publish.yaml').fetch('jobs').fetch('publish')
-          abort 'Publish must require tag creation' unless publish.fetch('if').split(' && ').include?('github.event.created')
-          steps = publish.fetch('steps')
-          login = steps.index { |step| step['uses'].to_s.start_with?('NuGet/login@') }
-          gate = 'bash scripts/check_release_tag.sh "$GITHUB_REF" "$GITHUB_SHA"'
-          abort 'Admission must run directly before NuGet login' unless login && login.positive? && steps[login - 1]['run'] == gate
+        shell: bash
+        run: ruby scripts/test_publish_workflow.rb
+
+      - name: Test package log verification
+        run: ./scripts/Test-PackageLogs.ps1
 
       - name: Restore, build and test
         env:
@@ -164,8 +157,6 @@ jobs:
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
 
       - name: Recheck release tag and master before login
         shell: bash
@@ -178,7 +169,8 @@ jobs:
           user: mfields
 
       - name: Publish package to nuget.org
+        shell: bash
         env:
           PACKAGE_VERSION: ${{ steps.version.outputs.package_version }}
           NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
-        run: dotnet nuget push "$env:PACKAGE_OUTPUT_DIR/Clc.Logging.$env:PACKAGE_VERSION.nupkg" --api-key $env:NUGET_API_KEY --source $env:NUGET_SOURCE --skip-duplicate
+        run: dotnet nuget push "$PACKAGE_OUTPUT_DIR/Clc.Logging.$PACKAGE_VERSION.nupkg" --api-key "$NUGET_API_KEY" --source "$NUGET_SOURCE"
