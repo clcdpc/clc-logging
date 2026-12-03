@@ -179,7 +179,7 @@ public sealed class HostConstructionTests
 
         using var host = builder.Build();
         var factory = host.Services.GetRequiredService<ILoggerFactory>();
-        Assert.IsInstanceOfType<LoggerFactory>(factory);
+        Assert.IsFalse(factory is LoggerFactory);
         // AddLogging supplies its own stock registration before the application's explicit one.
         // Enumerating the service must use the same effective policy and output as normal resolution.
         var enumerated = host.Services.GetServices<ILoggerFactory>().Single();

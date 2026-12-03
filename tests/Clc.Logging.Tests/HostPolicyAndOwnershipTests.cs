@@ -312,6 +312,39 @@ public sealed class HostPolicyAndOwnershipTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void GuardedFactoryAppliesScopeCaptureToProvidersAddedAfterBuild(bool captureScopes)
+    {
+        using var fixture = new LoggingFixture(options => options.Layout = new SimpleLayout("${message}|${scopeproperty:Context}"));
+        using var sink = new NLog.LogFactory { AutoShutdown = false };
+        sink.Configuration = new NLog.Config.LoggingConfiguration(sink);
+        var builder = fixture.Builder();
+        builder.Services.Configure<LoggerFilterOptions>(options => options.CaptureScopes = captureScopes);
+        builder.AddClcLogging(fixture.Logging);
+        using var host = builder.Build();
+        var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        Assert.IsFalse(factory is LoggerFactory);
+        Assert.AreSame(factory, host.Services.GetServices<ILoggerFactory>().Single());
+
+        var external = new ExternalScopeRecorder();
+        factory.AddProvider(new NLogLoggerProvider(new NLogProviderOptions { IncludeScopes = true }, sink));
+        factory.AddProvider(external);
+
+        var logger = factory.CreateLogger("LateScopes");
+        using (logger.BeginScope(new Dictionary<string, object?> { ["Context"] = "property" }))
+        using (logger.BeginScope("external scope"))
+        {
+            logger.LogInformation("event");
+        }
+
+        Assert.AreEqual(captureScopes ? "event|property" : "event|", fixture.Lines().Single());
+        Assert.AreEqual(captureScopes ? "external scope" : null, external.RecordedScope);
+        host.Dispose();
+        Assert.IsTrue(external.Disposed);
+    }
+
+    [TestMethod]
     public async Task ScopeReenablementTakesEffectBeforeNativeRefresh()
     {
         using var fixture = new LoggingFixture(options => options.Layout = new SimpleLayout("${message}|${scopeproperty:Context}"));

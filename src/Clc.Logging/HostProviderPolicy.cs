@@ -82,15 +82,13 @@ internal sealed class HostProviderPolicy
 
         // Dispatch scopes to the adapters even when the previous snapshot had capture disabled.
         var host = new LoggerFilterOptions { MinLevel = policy.MinLevel, CaptureScopes = true };
-        // A first general rule covers the minimum when no application rule matches.
-        host.Rules.Add(GuardRule(policy, new LoggerFilterRule(null, null, policy.MinLevel, null)));
         foreach (var rule in policy.Rules)
         {
             if (rule.ProviderName != NLogProviderName && rule.ProviderName != NLogProviderAlias &&
                 rule.ProviderName != ScopedProviderName && rule.ProviderName != ExternalProviderName &&
                 rule.ProviderName != ScopedProviderAlias)
             {
-                host.Rules.Add(GuardRule(policy, rule));
+                host.Rules.Add(rule);
             }
         }
         host.Rules.Add(new LoggerFilterRule(NLogProviderName, null, LogLevel.Trace,
@@ -99,16 +97,6 @@ internal sealed class HostProviderPolicy
         Volatile.Write(ref _retainedPolicy, new RetainedPolicy(policy, host));
         return host;
     }
-
-    // A raw provider may have bypassed the AddProvider adapter through the concrete base class.
-    // A cached rule for it is usable only when the native factory has already selected the current rule.
-    private LoggerFilterRule GuardRule(LoggerFilterOptions policy, LoggerFilterRule rule) =>
-        new(rule.ProviderName, rule.CategoryName, rule.LogLevel, (provider, category, level) =>
-        {
-            var current = Volatile.Read(ref _retainedPolicy);
-            return current is not null && ReferenceEquals(current.Options, policy) &&
-                (rule.Filter?.Invoke(provider, category, level) ?? true);
-        });
 
     private ILogger? GetRetainedLogger(string provider, string? alias, string category)
     {

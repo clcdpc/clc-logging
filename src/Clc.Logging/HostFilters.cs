@@ -21,7 +21,7 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
 
     public bool Connected => _connected;
 
-    public LoggerFactory CreateFactory(IServiceProvider services)
+    public ILoggerFactory CreateFactory(IServiceProvider services)
     {
         // Subscribe first. A notification that arrives during CurrentValue wins over that initial read.
         _subscription = application.OnChange((policy, _) => Publish(policy));
@@ -34,7 +34,7 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
         var providers = services.GetServices<ILoggerProvider>().Select(provider => providersPolicy.PrepareProvider(provider, owned: false)).ToArray();
         var options = services.GetService<IOptions<LoggerFactoryOptions>>();
         var scopes = providersPolicy.PrepareExternalScopes(options, services.GetService<IExternalScopeProvider>());
-        var factory = new HostLoggerFactory(providers, this, options, scopes, providersPolicy);
+        var factory = new LoggerFactory(providers, this, options, scopes);
         try
         {
             lock (_sync)
@@ -45,7 +45,7 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
                 _connected = _dispatching = true;
             }
             Drain();
-            return factory;
+            return new GuardedLoggerFactory(factory, providersPolicy);
         }
         catch
         {
@@ -142,17 +142,18 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
         }
     }
 
-    // LoggerFactory owns providers added through ILoggerFactory. Prepare them before native
-    // registration so they participate in live scope checks and alias collision detection.
-    private sealed class HostLoggerFactory(ILoggerProvider[] providers, HostFilters filters,
-        IOptions<LoggerFactoryOptions>? options, IExternalScopeProvider scopes, HostProviderPolicy policy)
-        : LoggerFactory(providers, filters, options, scopes), ILoggerFactory
+    // Keep the native factory private so provider additions always enter through the policy.
+    private sealed class GuardedLoggerFactory(LoggerFactory factory, HostProviderPolicy policy) : ILoggerFactory
     {
-        void ILoggerFactory.AddProvider(ILoggerProvider provider)
+        public ILogger CreateLogger(string categoryName) => factory.CreateLogger(categoryName);
+
+        public void AddProvider(ILoggerProvider provider)
         {
             ArgumentNullException.ThrowIfNull(provider);
-            base.AddProvider(policy.PrepareProvider(provider, owned: true));
+            factory.AddProvider(policy.PrepareProvider(provider, owned: true));
         }
+
+        public void Dispose() => factory.Dispose();
     }
 
     private sealed class FactorySubscription(HostFilters owner) : IDisposable
