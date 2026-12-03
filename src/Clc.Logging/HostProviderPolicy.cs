@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Immutable;
 using System.Reflection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -25,7 +26,7 @@ internal sealed class HostProviderPolicy
     private LoggerFactory? _nlogSelector;
     private RetainedPolicy? _retainedPolicy;
     private LoggerFilterOptions? _appliedHostOptions;
-    private readonly ConcurrentDictionary<string, ProviderIdentity> _providerAliases = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ImmutableHashSet<string?>> _providerAliases = new(StringComparer.Ordinal);
     private bool _usesExternalScopes;
 
     public ILoggerProvider PrepareProvider(ILoggerProvider provider, bool owned)
@@ -35,9 +36,9 @@ internal sealed class HostProviderPolicy
         var type = provider.GetType();
         var name = type.FullName!;
         var alias = type.GetCustomAttribute<ProviderAliasAttribute>()?.Alias;
-        var identity = new ProviderIdentity(alias);
-        _providerAliases.AddOrUpdate(name, identity, (_, previous) =>
-            previous.Alias == alias ? previous : previous with { Ambiguous = true });
+        // Validate the active policy before the native factory takes ownership of a new provider.
+        Volatile.Read(ref _retainedPolicy)?.GetLogger(name, alias, ClcLogging.StartupCategory);
+        _providerAliases.AddOrUpdate(name, ImmutableHashSet.Create<string?>(alias), (_, aliases) => aliases.Add(alias));
 
         if (provider is ISupportExternalScope external)
         {
@@ -66,20 +67,8 @@ internal sealed class HostProviderPolicy
 
     public void MarkApplied(LoggerFilterOptions hostOptions) => Volatile.Write(ref _appliedHostOptions, hostOptions);
 
-    public LoggerFilterOptions Update(LoggerFilterOptions policy)
+    public RetainedPolicy Prepare(LoggerFilterOptions policy)
     {
-        _nlogOptions.Update(policy);
-        if (_nlogSelector is null)
-        {
-            _sink = new LogFactory { AutoShutdown = false };
-            var configuration = new LoggingConfiguration(_sink);
-            configuration.AddRuleForAllLevels(new NullTarget());
-            _sink.Configuration = configuration;
-            var selector = new LoggerFactory([], _nlogOptions);
-            selector.AddProvider(new NLogLoggerProvider(new NLogProviderOptions { IncludeScopes = true }, _sink));
-            Volatile.Write(ref _nlogSelector, selector);
-        }
-
         // Dispatch scopes to the adapters even when the previous snapshot had capture disabled.
         var host = new LoggerFilterOptions { MinLevel = policy.MinLevel, CaptureScopes = true };
         foreach (var rule in policy.Rules)
@@ -94,14 +83,41 @@ internal sealed class HostProviderPolicy
         host.Rules.Add(new LoggerFilterRule(NLogProviderName, null, LogLevel.Trace,
             (_, category, level) => GetNLogLogger(category)?.IsEnabled(level) == true));
         host.Rules.Add(new LoggerFilterRule(ScopedProviderAlias, null, LogLevel.Trace, null));
-        Volatile.Write(ref _retainedPolicy, new RetainedPolicy(policy, host));
-        return host;
+        // Creating a native probe logger checks wildcard syntax for the provider without running predicates.
+        var prepared = new RetainedPolicy(policy, host);
+        _ = prepared.GetLogger(typeof(NLogLoggerProvider).FullName!, "NLog", ClcLogging.StartupCategory);
+        foreach (var (provider, aliases) in _providerAliases)
+        {
+            foreach (var alias in aliases)
+            {
+                _ = prepared.GetLogger(provider, alias, ClcLogging.StartupCategory);
+            }
+        }
+        return prepared;
+    }
+
+    public LoggerFilterOptions Publish(RetainedPolicy prepared)
+    {
+        _nlogOptions.Update(prepared.Options);
+        if (_nlogSelector is null)
+        {
+            _sink = new LogFactory { AutoShutdown = false };
+            var configuration = new LoggingConfiguration(_sink);
+            configuration.AddRuleForAllLevels(new NullTarget());
+            _sink.Configuration = configuration;
+            var selector = new LoggerFactory([], _nlogOptions);
+            selector.AddProvider(new NLogLoggerProvider(new NLogProviderOptions { IncludeScopes = true }, _sink));
+            Volatile.Write(ref _nlogSelector, selector);
+        }
+
+        Volatile.Write(ref _retainedPolicy, prepared);
+        return prepared.HostOptions;
     }
 
     private ILogger? GetRetainedLogger(string provider, string? alias, string category)
     {
         var current = Volatile.Read(ref _retainedPolicy);
-        if (current is null || (_providerAliases.TryGetValue(provider, out var identity) && identity.Ambiguous &&
+        if (current is null || (_providerAliases.TryGetValue(provider, out var aliases) && aliases.Count > 1 &&
             !ReferenceEquals(current.HostOptions, Volatile.Read(ref _appliedHostOptions)))) { return null; }
         return current.GetLogger(provider, alias, category);
     }
@@ -123,8 +139,6 @@ internal sealed class HostProviderPolicy
         finally { Interlocked.Exchange(ref _sink, null)?.Dispose(); }
     }
 
-    private readonly record struct ProviderIdentity(string? Alias, bool Ambiguous = false);
-
     [ProviderAlias(ScopedProviderAlias)]
     private sealed class ScopedExternalProvider(HostProviderPolicy policy, ILoggerProvider provider, string name,
         string? alias, bool owned, ISupportExternalScope external)
@@ -143,8 +157,6 @@ internal sealed class HostProviderPolicy
             var logger = provider.CreateLogger(category);
             if (ReferenceEquals(logger, NullLogger.Instance)) { return logger; }
 
-            // Validate native rule selection when the host creates the logger.
-            Volatile.Read(ref policy._retainedPolicy)?.GetLogger(name, alias, category);
             return new ScopedRetainedLogger(this, category, logger);
         }
 
@@ -177,7 +189,7 @@ internal sealed class HostProviderPolicy
         private ILogger? CurrentLogger(string category) => policy.GetRetainedLogger(name, alias, category);
     }
 
-    private sealed class RetainedPolicy(LoggerFilterOptions options, LoggerFilterOptions hostOptions)
+    internal sealed class RetainedPolicy(LoggerFilterOptions options, LoggerFilterOptions hostOptions)
     {
         private static readonly string ProbeName = typeof(FilterProbe).FullName!;
         private readonly ConcurrentDictionary<(string Name, string? Alias), LoggerFactory> _selectors = new();

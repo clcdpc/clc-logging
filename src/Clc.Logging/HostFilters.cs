@@ -31,7 +31,7 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
             if (_current is null) { ApplyStartupPolicy(initial); }
         }
 
-        var providers = services.GetServices<ILoggerProvider>().Select(provider => providersPolicy.PrepareProvider(provider, owned: false)).ToArray();
+        var providers = services.GetServices<ILoggerProvider>().Select(provider => PrepareProvider(provider, owned: false)).ToArray();
         var options = services.GetService<IOptions<LoggerFactoryOptions>>();
         var scopes = providersPolicy.PrepareExternalScopes(options, services.GetService<IExternalScopeProvider>());
         var factory = new LoggerFactory(providers, this, options, scopes);
@@ -45,7 +45,7 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
                 _connected = _dispatching = true;
             }
             Drain();
-            return new GuardedLoggerFactory(factory, providersPolicy);
+            return new GuardedLoggerFactory(factory, this);
         }
         catch
         {
@@ -86,8 +86,9 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
     private void ApplyStartupPolicy(LoggerFilterOptions policy)
     {
         var effective = ClcLoggingOptions.EffectivePolicy(policy);
+        var prepared = providersPolicy.Prepare(effective);
         logging.UpdateFilters(effective, rememberDecisions: !owned);
-        _current = providersPolicy.Update(effective);
+        _current = providersPolicy.Publish(prepared);
     }
 
     // A reentrant or concurrent notification queues behind the current dispatch without waiting
@@ -142,15 +143,20 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
         }
     }
 
+    private ILoggerProvider PrepareProvider(ILoggerProvider provider, bool owned)
+    {
+        lock (_sync) { return providersPolicy.PrepareProvider(provider, owned); }
+    }
+
     // Keep the native factory private so provider additions always enter through the policy.
-    private sealed class GuardedLoggerFactory(LoggerFactory factory, HostProviderPolicy policy) : ILoggerFactory
+    private sealed class GuardedLoggerFactory(LoggerFactory factory, HostFilters filters) : ILoggerFactory
     {
         public ILogger CreateLogger(string categoryName) => factory.CreateLogger(categoryName);
 
         public void AddProvider(ILoggerProvider provider)
         {
             ArgumentNullException.ThrowIfNull(provider);
-            factory.AddProvider(policy.PrepareProvider(provider, owned: true));
+            factory.AddProvider(filters.PrepareProvider(provider, owned: true));
         }
 
         public void Dispose() => factory.Dispose();

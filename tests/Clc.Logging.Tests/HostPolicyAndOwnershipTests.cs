@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Reflection.Emit;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -406,6 +407,57 @@ public sealed class HostPolicyAndOwnershipTests
         logger.LogInformation("after refresh");
         Assert.AreEqual(1, allowed.Events);
         Assert.AreEqual(0, denied.Events);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void MalformedRetainedProviderReloadKeepsPreviousPolicy(bool addAfterBuild)
+    {
+        const string alias = "RetainedReloadProbe";
+        const string malformedRule = "Logging:" + alias + ":LogLevel:*broken*";
+        const string defaultRule = "Logging:LogLevel:Default";
+        using var fixture = new LoggingFixture();
+        using var first = CreateAliasedProvider("OtherReloadProbe");
+        using var retained = CreateAliasedProvider(alias);
+        var builder = fixture.Builder();
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { [defaultRule] = "Information" });
+        builder.Logging.AddProvider(first);
+        if (!addAfterBuild) { builder.Logging.AddProvider(retained); }
+        builder.AddClcLogging(fixture.Logging);
+        using var host = builder.Build();
+        var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        if (addAfterBuild) { factory.AddProvider(retained); }
+        var logger = factory.CreateLogger(Category);
+        var startup = fixture.Logging.Logger;
+        logger.LogInformation("before malformed reload");
+
+        var configuration = (IConfigurationRoot)builder.Configuration;
+        configuration[defaultRule] = "None";
+        configuration[malformedRule] = "None";
+        var failure = Assert.ThrowsExactly<AggregateException>(configuration.Reload);
+        Assert.IsTrue(failure.Flatten().InnerExceptions.Any(error =>
+            error is InvalidOperationException && error.Message.Contains("wildcard", StringComparison.OrdinalIgnoreCase)));
+
+        Assert.IsTrue(startup.IsEnabled(LogLevel.Information));
+        Assert.IsTrue(logger.IsEnabled(LogLevel.Information));
+        startup.LogInformation("startup retained previous policy");
+        logger.LogInformation("host retained previous policy");
+        Assert.AreEqual(2, first.Events);
+        Assert.AreEqual(2, retained.Events);
+
+        configuration[malformedRule] = null;
+        configuration[defaultRule] = "Warning";
+        configuration["Logging:" + alias + ":LogLevel:" + Category] = "None";
+        configuration.Reload();
+        Assert.IsFalse(startup.IsEnabled(LogLevel.Information));
+        Assert.IsFalse(logger.IsEnabled(LogLevel.Information));
+        logger.LogInformation("disabled after corrected reload");
+        logger.LogWarning("other providers accepted corrected policy");
+        Assert.AreEqual(3, first.Events);
+        Assert.AreEqual(2, retained.Events);
+        CollectionAssert.AreEqual(new[] { "before malformed reload", "startup retained previous policy",
+            "host retained previous policy", "other providers accepted corrected policy" }, fixture.Messages());
     }
 
     private static (HostApplicationBuilder Builder, FilterMonitor Monitor) PrepareBlockedScopeTest(

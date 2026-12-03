@@ -17,7 +17,7 @@ namespace Clc.Logging;
 /// <summary>Owns one logging instance. Create before host construction; dispose after the host.</summary>
 public sealed class ClcLogging : IDisposable
 {
-    private const string StartupCategory = "Clc.Logging.Startup";
+    internal const string StartupCategory = "Clc.Logging.Startup";
     private static readonly Filter Deny = static (_, _, _) => false;
     private readonly LogFactory _factory = new() { AutoShutdown = false };
     private readonly Action<ClcLoggingOptions>? _configure;
