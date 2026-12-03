@@ -148,13 +148,18 @@ public sealed class HostConstructionTests
     }
 
     [TestMethod]
-    [DataRow(true)]
-    [DataRow(false)]
-    public void ApplicationFactoryControlsFinalHttpPolicy(bool addWildcard)
+    [DataRow(true, "default")]
+    [DataRow(false, "default")]
+    [DataRow(true, "before")]
+    [DataRow(true, "after")]
+    public void ApplicationFactoryControlsFinalHttpPolicy(bool addWildcard, string factoryRegistration)
     {
         using var fixture = new LoggingFixture();
         var builder = fixture.Builder();
+        builder.Logging.AddConsole();
+        if (factoryRegistration == "before") { builder.Services.AddSingleton<ILoggerFactory, LoggerFactory>(); }
         builder.AddClcLogging(fixture.Logging);
+        if (factoryRegistration == "after") { builder.Services.AddSingleton<ILoggerFactory, LoggerFactory>(); }
         if (addWildcard)
         {
             builder.Services.AddTransient<IOptionsFactory<LoggerFilterOptions>, WildcardFactory>();
@@ -165,7 +170,9 @@ public sealed class HostConstructionTests
         }
 
         using var host = builder.Build();
-        var client = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("System.Net.Http.HttpClient");
+        var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        Assert.IsInstanceOfType<LoggerFactory>(factory);
+        var client = factory.CreateLogger("System.Net.Http.HttpClient");
         client.LogInformation("below the conventional threshold");
         if (addWildcard) { client.LogCritical("disabled by factory wildcard"); }
         Assert.IsFalse(File.Exists(fixture.TodayFile));

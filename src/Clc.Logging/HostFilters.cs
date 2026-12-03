@@ -1,0 +1,129 @@
+using System.Runtime.ExceptionServices;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace Clc.Logging;
+
+// Private monitor for the native factory. The application's monitor remains the public DI service.
+internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> application, ClcLogging logging, bool owned)
+    : IOptionsMonitor<LoggerFilterOptions>
+{
+    private readonly object _sync = new();
+    private readonly Queue<LoggerFilterOptions> _pending = new();
+    private LoggerFilterOptions? _current;
+    private Action<LoggerFilterOptions, string?>? _refreshHost;
+    private IDisposable? _subscription;
+    private bool _connected;
+    private bool _dispatching;
+    private bool _closed;
+
+    public bool Connected => _connected;
+
+    public LoggerFactory CreateFactory(IServiceProvider services)
+    {
+        // Subscribe first. A notification that arrives during CurrentValue wins over that initial read.
+        _subscription = application.OnChange((policy, _) => Publish(policy));
+        var initial = application.CurrentValue;
+        lock (_sync) { _current ??= ClcLoggingOptions.EffectivePolicy(initial); }
+
+        var factory = ActivatorUtilities.CreateInstance<LoggerFactory>(services, this);
+        try
+        {
+            lock (_sync)
+            {
+                // The native constructor subscribes before it reads CurrentValue. Delay calling its
+                // listener until it finishes that read so it cannot restore an older snapshot.
+                _pending.Enqueue(_current!);
+                _connected = _dispatching = true;
+            }
+            Drain();
+            return factory;
+        }
+        catch
+        {
+            factory.Dispose();
+            throw;
+        }
+    }
+
+    LoggerFilterOptions IOptionsMonitor<LoggerFilterOptions>.CurrentValue
+    {
+        get { lock (_sync) { return _current!; } }
+    }
+
+    LoggerFilterOptions IOptionsMonitor<LoggerFilterOptions>.Get(string? name) => application.Get(name);
+
+    IDisposable IOptionsMonitor<LoggerFilterOptions>.OnChange(Action<LoggerFilterOptions, string?> listener)
+    {
+        lock (_sync) { _refreshHost = listener; }
+        return new FactorySubscription(this);
+    }
+
+    private void Publish(LoggerFilterOptions policy)
+    {
+        lock (_sync)
+        {
+            if (_closed) { return; }
+            _current = ClcLoggingOptions.EffectivePolicy(policy);
+            if (!_connected) { return; }
+            _pending.Enqueue(_current);
+            if (_dispatching) { return; }
+            _dispatching = true;
+        }
+        Drain();
+    }
+
+    // A reentrant or concurrent notification queues behind the current dispatch without waiting
+    // for LoggerFactory's lock, which Microsoft can hold across provider code.
+    private void Drain()
+    {
+        Exception? failure = null;
+        while (true)
+        {
+            LoggerFilterOptions? change;
+            Action<LoggerFilterOptions, string?>? refreshHost;
+            lock (_sync)
+            {
+                if (!_pending.TryDequeue(out change)) { _dispatching = false; break; }
+                refreshHost = _refreshHost;
+            }
+            try
+            {
+                logging.UpdateFilters(change, rememberDecisions: !owned);
+                refreshHost?.Invoke(change, Options.DefaultName);
+            }
+            catch (Exception error) { failure ??= error; }
+        }
+        if (failure is not null) { ExceptionDispatchInfo.Throw(failure); }
+    }
+
+    public void PrepareForDisposal() => logging.PrepareForHostDisposal();
+
+    public void Detach()
+    {
+        try
+        {
+            if (!owned) { logging.DetachHostFilters(); }
+        }
+        finally
+        {
+            IDisposable? subscription;
+            lock (_sync)
+            {
+                _closed = true;
+                _pending.Clear();
+                _current = null;
+                _refreshHost = null;
+                subscription = _subscription;
+                _subscription = null;
+            }
+            subscription?.Dispose();
+        }
+    }
+
+    private sealed class FactorySubscription(HostFilters owner) : IDisposable
+    {
+        public void Dispose() { lock (owner._sync) { owner._refreshHost = null; } }
+    }
+}

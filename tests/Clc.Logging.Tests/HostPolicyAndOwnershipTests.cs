@@ -1,0 +1,362 @@
+using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Primitives;
+using NLog.Extensions.Logging;
+using NLog.Layouts;
+using NLog.Targets;
+
+namespace Clc.Logging.Tests;
+
+[TestClass]
+public sealed class HostPolicyAndOwnershipTests
+{
+    private const string Category = "Clc.Logging.Startup";
+
+    [TestMethod]
+    [DataRow("")]
+    [DataRow("named")]
+    public void StockMonitorNotificationsDriveBothLoggers(string name)
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var source = new FilterChanges(name);
+        var threshold = LogLevel.Information;
+        builder.Services.AddSingleton<IOptionsChangeTokenSource<LoggerFilterOptions>>(source);
+        builder.Services.Configure<LoggerFilterOptions>(name, options =>
+            options.Rules.Add(new LoggerFilterRule(typeof(NLogLoggerProvider).FullName, Category, threshold, null)));
+        var startup = fixture.Logging.Logger;
+        builder.AddClcLogging(fixture.Logging);
+        using var host = builder.Build();
+        var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger(Category);
+        foreach (var enabled in new[] { false, true, false })
+        {
+            threshold = enabled ? LogLevel.Information : LogLevel.None;
+            source.Reload();
+            AssertAgreement(fixture.Logging, startup, logger, enabled);
+        }
+
+        var monitor = host.Services.GetRequiredService<IOptionsMonitor<LoggerFilterOptions>>();
+        Assert.AreEqual(LogLevel.None, monitor.Get(name).Rules.Single(r => r.ProviderName == typeof(NLogLoggerProvider).FullName).LogLevel);
+        if (name.Length > 0) { Assert.IsFalse(monitor.CurrentValue.Rules.Any(r => r.ProviderName == typeof(NLogLoggerProvider).FullName)); }
+        CollectionAssert.AreEqual(new[] { "enabled startup", "enabled host" }, fixture.Messages());
+    }
+
+    [TestMethod]
+    [DataRow(null)]
+    [DataRow("")]
+    [DataRow("named")]
+    public void CustomMonitorNotificationPolicyWinsOverCurrentValue(string? name)
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var monitor = new FilterMonitor();
+        var startup = fixture.Logging.Logger;
+        builder.AddClcLogging(fixture.Logging);
+        builder.Services.AddSingleton<IOptionsMonitor<LoggerFilterOptions>>(monitor);
+        using var host = builder.Build();
+        var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger(Category);
+        Assert.AreSame(monitor, host.Services.GetRequiredService<IOptionsMonitor<LoggerFilterOptions>>());
+        foreach (var enabled in new[] { false, true, false })
+        {
+            var options = Policy(enabled ? LogLevel.Information : LogLevel.None);
+            monitor.Notify(options, name);
+            AssertAgreement(fixture.Logging, startup, logger, enabled);
+            Assert.HasCount(1, options.Rules);
+        }
+        CollectionAssert.AreEqual(new[] { "enabled startup", "enabled host" }, fixture.Messages());
+    }
+
+    [TestMethod]
+    public async Task NotificationDuringInitialReadWinsOverTheOlderSnapshot()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var monitor = new FilterMonitor
+        {
+            Read = () =>
+            {
+                reading.TrySetResult();
+                resume.Task.GetAwaiter().GetResult();
+                return new LoggerFilterOptions();
+            }
+        };
+        builder.Services.AddSingleton<IOptionsMonitor<LoggerFilterOptions>>(monitor);
+        builder.AddClcLogging(fixture.Logging);
+        var building = Task.Run(builder.Build);
+        try
+        {
+            await reading.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            monitor.Notify(Policy(LogLevel.None), null);
+        }
+        finally { resume.SetResult(); }
+        using var host = await building.WaitAsync(TimeSpan.FromSeconds(10));
+        var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger(Category);
+        AssertAgreement(fixture.Logging, fixture.Logging.Logger, logger, enabled: false);
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ShutdownSamplingAllowsReloadUnderTheApplicationLock(bool explicitPolicy)
+    {
+        var policyLock = new object();
+        var sampling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lockHeld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool Sample()
+        {
+            sampling.TrySetResult();
+            lock (policyLock) { return true; }
+        }
+
+        var fixture = new LoggingFixture(options =>
+        {
+            if (explicitPolicy) { options.StartupTeardownPolicy = _ => Sample(); }
+        });
+        var monitor = new FilterMonitor { Read = () => Policy(LogLevel.Information, (_, _, _) => explicitPolicy || Sample()) };
+        var builder = fixture.Builder();
+        builder.Services.AddSingleton<IOptionsMonitor<LoggerFilterOptions>>(monitor);
+        builder.AddClcLogging(fixture.Logging);
+        var host = builder.Build();
+        var reload = Task.Run(() =>
+        {
+            lock (policyLock)
+            {
+                lockHeld.SetResult();
+                sampling.Task.GetAwaiter().GetResult();
+                var replacement = Policy(LogLevel.None);
+                monitor.Read = () => replacement;
+                monitor.Notify(replacement, Options.DefaultName);
+            }
+        });
+        await lockHeld.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var dispose = Task.Run(host.Dispose);
+        await Task.WhenAll(reload, dispose).WaitAsync(TimeSpan.FromSeconds(10));
+
+        using var completedFixture = fixture;
+        var startup = fixture.Logging.Logger;
+        Assert.IsFalse(startup.IsEnabled(LogLevel.Critical));
+        startup.LogCritical("superseded policy must stay disabled");
+        Assert.IsFalse(File.Exists(fixture.TodayFile));
+    }
+
+    [TestMethod]
+    [DataRow(false, false, false)]
+    [DataRow(false, true, false)]
+    [DataRow(true, false, false)]
+    [DataRow(true, true, false)]
+    [DataRow(false, true, true)]
+    [DataRow(true, true, true)]
+    public async Task ThrowingServiceDisposalClosesOnlyThePackageOwnedInstance(bool web, bool async, bool conflict)
+    {
+        using var fixture = new LoggingFixture();
+        using var unrelated = new LoggingFixture();
+        var directory = Path.GetDirectoryName(fixture.Logging.DirectoryPath)!;
+        IHostApplicationBuilder builder = web ? WebApplication.CreateBuilder() : fixture.Builder();
+        builder.Logging.ClearProviders();
+        var layout = new TrackingLayout();
+        var target = new TrackingTarget();
+        builder.AddClcLogging(ConfigurationFixture.Paths(directory), options =>
+        {
+            options.Layout = layout;
+            options.ConfigureNLog = configuration =>
+            {
+                configuration.AddTarget("tracking", target);
+                configuration.AddRuleForAllLevels(target, Category);
+            };
+        });
+        if (conflict) { builder.Services.AddSingleton(unrelated.Logging); }
+        builder.Services.AddSingleton<ThrowingDisposer>(_ => async ? new AsyncThrowingDisposer() : new ThrowingDisposer());
+        var host = BuildHost(builder);
+        var owned = host.Services.GetServices<ClcLogging>().First();
+        Assert.AreSame(conflict ? unrelated.Logging : owned, host.Services.GetRequiredService<ClcLogging>());
+        Assert.IsTrue(owned.Logger.IsEnabled(LogLevel.Critical));
+        var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger(Category);
+        logger.LogCritical("package-owned output");
+        var throwing = host.Services.GetRequiredService<ThrowingDisposer>();
+
+        if (async)
+        {
+            Assert.AreSame(throwing.Failure, await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => ((IAsyncDisposable)host).DisposeAsync().AsTask()));
+        }
+        else { Assert.AreSame(throwing.Failure, Assert.ThrowsExactly<InvalidOperationException>(host.Dispose)); }
+        host.Dispose();
+
+        if (OperatingSystem.IsWindows())
+        {
+            using var released = new FileStream(fixture.TodayFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        }
+        Assert.ThrowsExactly<ObjectDisposedException>(() => _ = owned.Logger);
+        Assert.AreEqual(1, layout.Closures);
+        Assert.AreEqual(1, target.Closures);
+        Assert.IsFalse(File.Exists(unrelated.TodayFile));
+        Assert.IsTrue(unrelated.Logging.Logger.IsEnabled(LogLevel.Critical));
+        using var replacement = ClcLogging.CreateForDirectory(directory);
+        var replacementBuilder = fixture.Builder();
+        replacementBuilder.AddClcLogging(replacement);
+        using var replacementHost = replacementBuilder.Build();
+        replacement.Logger.LogCritical("replacement output");
+        CollectionAssert.AreEqual(new[] { "package-owned output", "replacement output" }, fixture.Messages());
+    }
+
+    [TestMethod]
+    public void FailedBuildClosesThePackageInstanceEvenWithAnotherRegistrationAndNoProvider()
+    {
+        using var fixture = new LoggingFixture();
+        using var unrelated = new LoggingFixture();
+        var builder = fixture.Builder();
+        var directory = Path.GetDirectoryName(fixture.Logging.DirectoryPath)!;
+        var layout = new TrackingLayout();
+        builder.AddClcLogging(ConfigurationFixture.Paths(directory), options => options.Layout = layout);
+        builder.Logging.ClearProviders();
+        builder.Services.AddSingleton(unrelated.Logging);
+        builder.Services.AddSingleton<IHostLifetime>(services =>
+        {
+            var owned = services.GetServices<ClcLogging>().First();
+            owned.Logger.LogCritical("package-owned construction output");
+            throw new InvalidOperationException("lifetime construction failed");
+        });
+
+        var failure = Assert.ThrowsExactly<InvalidOperationException>(() => builder.Build());
+        Assert.AreEqual("lifetime construction failed", failure.Message);
+        Assert.AreEqual(1, layout.Closures);
+        CollectionAssert.AreEqual(new[] { "package-owned construction output" }, fixture.Messages());
+        Assert.IsTrue(unrelated.Logging.Logger.IsEnabled(LogLevel.Critical));
+        Assert.IsFalse(File.Exists(unrelated.TodayFile));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task CallerLoggingSurvivesExceptionalDisposal(bool web)
+    {
+        using var fixture = new LoggingFixture();
+        IHostApplicationBuilder builder = web ? WebApplication.CreateBuilder() : fixture.Builder();
+        builder.Logging.ClearProviders();
+        builder.AddClcLogging(fixture.Logging);
+        builder.Logging.AddFilter(Category, LogLevel.Warning);
+        builder.Services.AddSingleton<ThrowingDisposer>();
+        var host = BuildHost(builder);
+        var throwing = host.Services.GetRequiredService<ThrowingDisposer>();
+
+        Assert.AreSame(throwing.Failure, await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+            () => ((IAsyncDisposable)host).DisposeAsync().AsTask()));
+        Assert.IsFalse(fixture.Logging.Logger.IsEnabled(LogLevel.Information));
+        fixture.Logging.Logger.LogCritical("caller output after failure");
+        CollectionAssert.AreEqual(new[] { "caller output after failure" }, fixture.Messages());
+    }
+
+    [TestMethod]
+    public void DisposalReportsBothHostAndFilterCleanupFailuresAndClosesTargets()
+    {
+        using var fixture = new LoggingFixture();
+        var monitorFailure = new InvalidOperationException("subscription disposal failed");
+        var monitor = new FilterMonitor { OnUnsubscribe = () => throw monitorFailure };
+        var builder = fixture.Builder();
+        var layout = new TrackingLayout();
+        builder.Services.AddSingleton<IOptionsMonitor<LoggerFilterOptions>>(monitor);
+        builder.Services.AddSingleton<ThrowingDisposer>();
+        builder.AddClcLogging(ConfigurationFixture.Paths(Path.GetDirectoryName(fixture.Logging.DirectoryPath)!),
+            options => options.Layout = layout);
+        var host = builder.Build();
+        var throwing = host.Services.GetRequiredService<ThrowingDisposer>();
+
+        var errors = Assert.ThrowsExactly<AggregateException>(host.Dispose).InnerExceptions;
+        CollectionAssert.AreEqual(new Exception[] { throwing.Failure, monitorFailure }, errors.ToArray());
+        Assert.AreEqual(1, layout.Closures);
+    }
+
+    [TestMethod]
+    public void DelegateFactoryFailsBeforeItsIndependentFilteringCanBeUsed()
+    {
+        using var fixture = new LoggingFixture();
+        var builder = fixture.Builder();
+        builder.AddClcLogging(fixture.Logging);
+        builder.Services.AddSingleton<ILoggerFactory>(_ => throw new InvalidOperationException("factory should not run"));
+        var failure = Assert.ThrowsExactly<NotSupportedException>(() => builder.Build());
+        StringAssert.Contains(failure.Message, "Microsoft LoggerFactory");
+    }
+
+    private static IHost BuildHost(IHostApplicationBuilder builder) =>
+        builder is WebApplicationBuilder app ? app.Build() : ((HostApplicationBuilder)builder).Build();
+
+    private static LoggerFilterOptions Policy(LogLevel level, Func<string?, string?, LogLevel, bool>? predicate = null) =>
+        new() { Rules = { new LoggerFilterRule(typeof(NLogLoggerProvider).FullName, Category, level, predicate) } };
+
+    private static void AssertAgreement(ClcLogging logging, ILogger startup, ILogger host, bool enabled)
+    {
+        Assert.AreEqual(enabled, host.IsEnabled(LogLevel.Critical));
+        Assert.AreEqual(enabled, startup.IsEnabled(LogLevel.Critical));
+        Assert.AreEqual(enabled, logging.Logger.IsEnabled(LogLevel.Critical));
+        startup.LogCritical(enabled ? "enabled startup" : "disabled startup");
+        host.LogCritical(enabled ? "enabled host" : "disabled host");
+    }
+
+    private sealed class FilterChanges(string name) : IOptionsChangeTokenSource<LoggerFilterOptions>
+    {
+        private CancellationTokenSource _next = new();
+        public string Name => name;
+        public IChangeToken GetChangeToken() => new CancellationChangeToken(_next.Token);
+        public void Reload()
+        {
+            using var previous = Interlocked.Exchange(ref _next, new CancellationTokenSource());
+            previous.Cancel();
+        }
+    }
+
+    private sealed class FilterMonitor : IOptionsMonitor<LoggerFilterOptions>
+    {
+        private event Action<LoggerFilterOptions, string?>? Changed;
+        public Func<LoggerFilterOptions> Read { get; set; } = () => new();
+        public Action? OnUnsubscribe { get; init; }
+        public LoggerFilterOptions CurrentValue => Read();
+        public LoggerFilterOptions Get(string? name) => CurrentValue;
+
+        public IDisposable OnChange(Action<LoggerFilterOptions, string?> listener)
+        {
+            Changed += listener;
+            return new Subscription(() =>
+            {
+                Changed -= listener;
+                OnUnsubscribe?.Invoke();
+            });
+        }
+
+        public void Notify(LoggerFilterOptions options, string? name) => Changed?.Invoke(options, name);
+
+        private sealed class Subscription(Action unsubscribe) : IDisposable
+        {
+            public void Dispose() => unsubscribe();
+        }
+    }
+
+    private sealed class TrackingLayout : Layout
+    {
+        public int Closures { get; private set; }
+        protected override string GetFormattedMessage(NLog.LogEventInfo logEvent) => "test - " + logEvent.FormattedMessage;
+        protected override void CloseLayout() => Closures++;
+    }
+
+    private sealed class TrackingTarget : Target
+    {
+        public int Closures { get; private set; }
+        protected override void CloseTarget() => Closures++;
+    }
+
+    private class ThrowingDisposer : IDisposable
+    {
+        public InvalidOperationException Failure { get; } = new("disposal failed");
+        public void Dispose() => throw Failure;
+    }
+
+    private sealed class AsyncThrowingDisposer : ThrowingDisposer, IAsyncDisposable
+    {
+        public ValueTask DisposeAsync() => ValueTask.FromException(Failure);
+    }
+}
