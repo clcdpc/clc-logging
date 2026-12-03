@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
-using System.Reflection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using NLog;
@@ -35,8 +34,7 @@ internal sealed class HostProviderPolicy
 
         var type = provider.GetType();
         var name = type.FullName!;
-        var alias = type.GetCustomAttribute<ProviderAliasAttribute>()?.Alias;
-        if (alias is "") { alias = null; }
+        var alias = GetProviderAlias(type);
         // Validate the active policy before the native factory takes ownership of a new provider.
         Volatile.Read(ref _retainedPolicy)?.GetLogger(name, alias, ClcLogging.StartupCategory);
         _providerAliases.AddOrUpdate(name, ImmutableHashSet.Create<string?>(alias), (_, aliases) => aliases.Add(alias));
@@ -47,6 +45,16 @@ internal sealed class HostProviderPolicy
             return new ScopedExternalProvider(this, provider, name, alias, owned, external);
         }
         return new ScopedRetainedProvider(this, provider, name, alias, owned);
+    }
+
+    private static string? GetProviderAlias(Type providerType)
+    {
+        // Match Microsoft's metadata lookup without calling application attribute constructors.
+        var metadata = providerType.CustomAttributes.FirstOrDefault(attribute =>
+            attribute.AttributeType.FullName == typeof(ProviderAliasAttribute).FullName &&
+            attribute.ConstructorArguments.Count > 0);
+        var alias = metadata?.ConstructorArguments[0].Value?.ToString();
+        return string.IsNullOrEmpty(alias) ? null : alias;
     }
 
     public IExternalScopeProvider PrepareExternalScopes(IOptions<LoggerFactoryOptions>? options, IExternalScopeProvider? scopes)
@@ -145,7 +153,8 @@ internal sealed class HostProviderPolicy
         string? alias, bool owned, ISupportExternalScope external)
         : ScopedRetainedProvider(policy, provider, name, alias, owned), ISupportExternalScope
     {
-        public void SetScopeProvider(IExternalScopeProvider scopeProvider) => external.SetScopeProvider(scopeProvider);
+        public void SetScopeProvider(IExternalScopeProvider scopeProvider) =>
+            external.SetScopeProvider(scopeProvider is GuardedExternalScopes guarded ? guarded.Inner : scopeProvider);
     }
 
     [ProviderAlias(ScopedProviderAlias)]
@@ -229,11 +238,13 @@ internal sealed class HostProviderPolicy
 
     private sealed class GuardedExternalScopes(HostProviderPolicy policy, IExternalScopeProvider scopes) : IExternalScopeProvider
     {
-        public void ForEachScope<TState>(Action<object?, TState> callback, TState state) => scopes.ForEachScope(callback, state);
+        public IExternalScopeProvider Inner { get; } = scopes;
+
+        public void ForEachScope<TState>(Action<object?, TState> callback, TState state) => Inner.ForEachScope(callback, state);
 
         public IDisposable Push(object? state) =>
             Volatile.Read(ref policy._usesExternalScopes) && Volatile.Read(ref policy._retainedPolicy)?.Options.CaptureScopes == true
-                ? scopes.Push(state) : FilterProbe.Instance;
+                ? Inner.Push(state) : FilterProbe.Instance;
     }
 
     private sealed class FilterProbe : ILoggerProvider, ILogger

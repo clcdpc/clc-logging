@@ -309,7 +309,40 @@ public sealed class HostPolicyAndOwnershipTests
             using var scope = logger.BeginScope("disabled");
             logger.LogInformation("during refresh");
             Assert.IsNull(retained.RecordedScope);
+            using (retained.Push("provider context"))
+            {
+                logger.LogInformation("with a provider scope during refresh");
+                Assert.AreEqual("provider context", retained.RecordedScope);
+            }
         });
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ProviderCreatedScopesRemainAvailableWithCallerCaptureDisabled(bool addAfterBuild)
+    {
+        using var fixture = new LoggingFixture();
+        using var retained = new ExternalScopeRecorder();
+        var builder = fixture.Builder();
+        builder.Services.Configure<LoggerFilterOptions>(options => options.CaptureScopes = false);
+        if (!addAfterBuild) { builder.Logging.AddProvider(retained); }
+        builder.AddClcLogging(fixture.Logging);
+        using var host = builder.Build();
+        var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        if (addAfterBuild) { factory.AddProvider(retained); }
+
+        var logger = factory.CreateLogger("ProviderScopes");
+        using var callerScope = logger.BeginScope("caller context");
+        logger.LogInformation("without a provider scope");
+        Assert.IsNull(retained.RecordedScope);
+        using (retained.Push("provider context"))
+        {
+            logger.LogInformation("with a provider scope");
+            Assert.AreEqual("provider context", retained.RecordedScope);
+        }
+        logger.LogInformation("after the provider scope");
+        Assert.IsNull(retained.RecordedScope);
     }
 
     [TestMethod]
@@ -503,18 +536,20 @@ public sealed class HostPolicyAndOwnershipTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public void RetainedProviderWithEmptyAliasIgnoresEmptyProviderRule(bool addAfterBuild)
+    [DataRow("", false)]
+    [DataRow("", true)]
+    [DataRow(DerivedAliasProvider.Alias, false)]
+    [DataRow(DerivedAliasProvider.Alias, true)]
+    public void RetainedProviderIgnoresAliasesTheNativeFactoryIgnores(string alias, bool addAfterBuild)
     {
         using var fixture = new LoggingFixture();
-        using var retained = new EmptyAliasProvider();
+        using AliasProbeProvider retained = alias.Length == 0 ? new EmptyAliasProvider() : new DerivedAliasProvider();
         var builder = fixture.Builder();
         if (!addAfterBuild) { builder.Logging.AddProvider(retained); }
         builder.Services.Configure<LoggerFilterOptions>(options =>
         {
             options.MinLevel = LogLevel.None;
-            options.Rules.Add(new LoggerFilterRule(string.Empty, Category, LogLevel.Information, null));
+            options.Rules.Add(new LoggerFilterRule(alias, Category, LogLevel.Information, null));
         });
         builder.AddClcLogging(fixture.Logging);
         using var host = builder.Build();
@@ -523,7 +558,7 @@ public sealed class HostPolicyAndOwnershipTests
 
         var logger = factory.CreateLogger(Category);
         Assert.IsFalse(logger.IsEnabled(LogLevel.Information));
-        logger.LogInformation("empty alias must not enable logging");
+        logger.LogInformation("ignored alias must not enable logging");
         Assert.AreEqual(0, retained.Events);
     }
 
@@ -845,12 +880,21 @@ public sealed class HostPolicyAndOwnershipTests
     [ProviderAlias("")]
     private sealed class EmptyAliasProvider : AliasProbeProvider;
 
+    private sealed class DerivedAliasAttribute() : ProviderAliasAttribute(DerivedAliasProvider.Alias);
+
+    [DerivedAlias]
+    private sealed class DerivedAliasProvider : AliasProbeProvider
+    {
+        public const string Alias = "DerivedAliasProbe";
+    }
+
     private sealed class ExternalScopeRecorder : ILoggerProvider, ISupportExternalScope, ILogger
     {
         private IExternalScopeProvider? _scopes;
         public string? RecordedScope { get; private set; }
         public bool Disposed { get; private set; }
         public void SetScopeProvider(IExternalScopeProvider scopeProvider) => _scopes = scopeProvider;
+        public IDisposable Push(string scope) => _scopes!.Push(scope);
         public ILogger CreateLogger(string categoryName) => this;
         public void Dispose() => Disposed = true;
         public bool IsEnabled(LogLevel logLevel) => true;
