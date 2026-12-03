@@ -17,41 +17,51 @@ internal sealed class HostProviderPolicy
 {
     private static readonly string NLogProviderName = typeof(ClcLogging.HostNLogProvider).FullName!;
     private const string NLogProviderAlias = nameof(ClcLogging.HostNLogProvider);
+    private const string ScopedProviderAlias = nameof(ScopedRetainedProvider);
     private static readonly string ScopedProviderName = typeof(ScopedRetainedProvider).FullName!;
+    private static readonly string ExternalProviderName = typeof(ScopedExternalProvider).FullName!;
     private readonly LocalFilterOptions _nlogOptions = new();
     private LogFactory? _sink;
     private LoggerFactory? _nlogSelector;
     private RetainedPolicy? _retainedPolicy;
     private LoggerFilterOptions? _appliedHostOptions;
-    private IReadOnlyDictionary<string, string?> _providerAliases = new Dictionary<string, string?>();
+    private readonly ConcurrentDictionary<string, ProviderIdentity> _providerAliases = new(StringComparer.Ordinal);
+    private bool _usesExternalScopes;
 
-    public ILoggerProvider[] PrepareProviders(IEnumerable<ILoggerProvider> providers)
+    public ILoggerProvider PrepareProvider(ILoggerProvider provider, bool owned)
     {
-        var registered = providers.ToArray();
-        _providerAliases = registered.Select(provider => provider.GetType()).Distinct()
-            .GroupBy(type => type.FullName!, StringComparer.Ordinal)
-            .Select(group => (Name: group.Key, Aliases: group.Select(GetAlias).Distinct().ToArray()))
-            .Where(group => group.Aliases.Length == 1)
-            .ToDictionary(group => group.Name, group => group.Aliases[0], StringComparer.Ordinal);
+        if (provider is ClcLogging.HostNLogProvider) { return provider; }
 
-        // External scopes belong to the host factory. Only per-logger scopes need forwarding.
-        return registered.Select(provider => provider is ClcLogging.HostNLogProvider or ISupportExternalScope
-            ? provider : new ScopedRetainedProvider(this, provider)).ToArray();
+        var type = provider.GetType();
+        var name = type.FullName!;
+        var alias = type.GetCustomAttribute<ProviderAliasAttribute>()?.Alias;
+        var identity = new ProviderIdentity(alias);
+        _providerAliases.AddOrUpdate(name, identity, (_, previous) =>
+            previous.Alias == alias ? previous : previous with { Ambiguous = true });
+
+        if (provider is ISupportExternalScope external)
+        {
+            Volatile.Write(ref _usesExternalScopes, true);
+            return new ScopedExternalProvider(this, provider, name, alias, owned, external);
+        }
+        return new ScopedRetainedProvider(this, provider, name, alias, owned);
     }
 
-    private static string? GetAlias(Type provider) => provider.GetCustomAttribute<ProviderAliasAttribute>()?.Alias;
-
-    public IExternalScopeProvider? PrepareExternalScopes(ILoggerProvider[] providers,
-        IOptions<LoggerFactoryOptions>? options, IExternalScopeProvider? scopes)
+    public IExternalScopeProvider PrepareExternalScopes(IOptions<LoggerFactoryOptions>? options, IExternalScopeProvider? scopes)
     {
-        if (scopes is null && providers.Any(provider => provider is ISupportExternalScope))
+        if (scopes is not null)
         {
-            // Ask the native factory for its default so ActivityTrackingOptions still apply.
+            Volatile.Write(ref _usesExternalScopes, true);
+        }
+        else
+        {
+            // Ask the native factory for its default so ActivityTrackingOptions still apply,
+            // including when the first external-scope provider is added after Build.
             var probe = new ExternalScopeProbe();
             using var factory = new LoggerFactory([probe], new LocalFilterOptions(), options);
-            scopes = probe.Scopes;
+            scopes = probe.Scopes!;
         }
-        return scopes is null ? null : new GuardedExternalScopes(this, scopes);
+        return new GuardedExternalScopes(this, scopes);
     }
 
     public void MarkApplied(LoggerFilterOptions hostOptions) => Volatile.Write(ref _appliedHostOptions, hostOptions);
@@ -70,40 +80,40 @@ internal sealed class HostProviderPolicy
             Volatile.Write(ref _nlogSelector, selector);
         }
 
-        var host = new LoggerFilterOptions { MinLevel = policy.MinLevel, CaptureScopes = policy.CaptureScopes };
+        // Dispatch scopes to the adapters even when the previous snapshot had capture disabled.
+        var host = new LoggerFilterOptions { MinLevel = policy.MinLevel, CaptureScopes = true };
         // A first general rule covers the minimum when no application rule matches.
         host.Rules.Add(GuardRule(policy, new LoggerFilterRule(null, null, policy.MinLevel, null)));
         foreach (var rule in policy.Rules)
         {
             if (rule.ProviderName != NLogProviderName && rule.ProviderName != NLogProviderAlias &&
-                rule.ProviderName != ScopedProviderName)
+                rule.ProviderName != ScopedProviderName && rule.ProviderName != ExternalProviderName &&
+                rule.ProviderName != ScopedProviderAlias)
             {
                 host.Rules.Add(GuardRule(policy, rule));
             }
         }
         host.Rules.Add(new LoggerFilterRule(NLogProviderName, null, LogLevel.Trace,
             (_, category, level) => GetNLogLogger(category)?.IsEnabled(level) == true));
-        host.Rules.Add(new LoggerFilterRule(ScopedProviderName, null, LogLevel.Trace, null));
+        host.Rules.Add(new LoggerFilterRule(ScopedProviderAlias, null, LogLevel.Trace, null));
         Volatile.Write(ref _retainedPolicy, new RetainedPolicy(policy, host));
         return host;
     }
 
-    // Keep native thresholds and scope selection for retained providers. If a cached rule is
-    // stale, check the current rule before letting it admit an event.
+    // A raw provider may have bypassed the AddProvider adapter through the concrete base class.
+    // A cached rule for it is usable only when the native factory has already selected the current rule.
     private LoggerFilterRule GuardRule(LoggerFilterOptions policy, LoggerFilterRule rule) =>
         new(rule.ProviderName, rule.CategoryName, rule.LogLevel, (provider, category, level) =>
         {
             var current = Volatile.Read(ref _retainedPolicy);
-            if (current is null) { return false; }
-            if (ReferenceEquals(current.Options, policy)) { return rule.Filter?.Invoke(provider, category, level) ?? true; }
-            return provider is not null && category is not null && _providerAliases.TryGetValue(provider, out var alias) &&
-                current.GetLogger(provider, alias, category).IsEnabled(level);
+            return current is not null && ReferenceEquals(current.Options, policy) &&
+                (rule.Filter?.Invoke(provider, category, level) ?? true);
         });
 
     private ILogger? GetRetainedLogger(string provider, string? alias, string category)
     {
         var current = Volatile.Read(ref _retainedPolicy);
-        if (current is null || (!_providerAliases.ContainsKey(provider) &&
+        if (current is null || (_providerAliases.TryGetValue(provider, out var identity) && identity.Ambiguous &&
             !ReferenceEquals(current.HostOptions, Volatile.Read(ref _appliedHostOptions)))) { return null; }
         return current.GetLogger(provider, alias, category);
     }
@@ -125,10 +135,20 @@ internal sealed class HostProviderPolicy
         finally { Interlocked.Exchange(ref _sink, null)?.Dispose(); }
     }
 
-    private sealed class ScopedRetainedProvider(HostProviderPolicy policy, ILoggerProvider provider) : ILoggerProvider
+    private readonly record struct ProviderIdentity(string? Alias, bool Ambiguous = false);
+
+    [ProviderAlias(ScopedProviderAlias)]
+    private sealed class ScopedExternalProvider(HostProviderPolicy policy, ILoggerProvider provider, string name,
+        string? alias, bool owned, ISupportExternalScope external)
+        : ScopedRetainedProvider(policy, provider, name, alias, owned), ISupportExternalScope
     {
-        private readonly string _name = provider.GetType().FullName!;
-        private readonly string? _alias = GetAlias(provider.GetType());
+        public void SetScopeProvider(IExternalScopeProvider scopeProvider) => external.SetScopeProvider(scopeProvider);
+    }
+
+    [ProviderAlias(ScopedProviderAlias)]
+    private class ScopedRetainedProvider(HostProviderPolicy policy, ILoggerProvider provider,
+        string name, string? alias, bool owned) : ILoggerProvider
+    {
 
         public ILogger CreateLogger(string category)
         {
@@ -136,11 +156,14 @@ internal sealed class HostProviderPolicy
             if (ReferenceEquals(logger, NullLogger.Instance)) { return logger; }
 
             // Validate native rule selection when the host creates the logger.
-            Volatile.Read(ref policy._retainedPolicy)?.GetLogger(_name, _alias, category);
+            Volatile.Read(ref policy._retainedPolicy)?.GetLogger(name, alias, category);
             return new ScopedRetainedLogger(this, category, logger);
         }
 
-        public void Dispose() { } // The registered provider stays owned by DI or its caller.
+        public void Dispose()
+        {
+            if (owned) { provider.Dispose(); }
+        }
 
         private sealed class ScopedRetainedLogger(ScopedRetainedProvider owner, string category, ILogger logger) : ILogger
         {
@@ -163,7 +186,7 @@ internal sealed class HostProviderPolicy
             }
         }
 
-        private ILogger? CurrentLogger(string category) => policy.GetRetainedLogger(_name, _alias, category);
+        private ILogger? CurrentLogger(string category) => policy.GetRetainedLogger(name, alias, category);
     }
 
     private sealed class RetainedPolicy(LoggerFilterOptions options, LoggerFilterOptions hostOptions)
@@ -208,7 +231,8 @@ internal sealed class HostProviderPolicy
         public void ForEachScope<TState>(Action<object?, TState> callback, TState state) => scopes.ForEachScope(callback, state);
 
         public IDisposable Push(object? state) =>
-            Volatile.Read(ref policy._retainedPolicy)?.Options.CaptureScopes == true ? scopes.Push(state) : FilterProbe.Instance;
+            Volatile.Read(ref policy._usesExternalScopes) && Volatile.Read(ref policy._retainedPolicy)?.Options.CaptureScopes == true
+                ? scopes.Push(state) : FilterProbe.Instance;
     }
 
     private sealed class FilterProbe : ILoggerProvider, ILogger

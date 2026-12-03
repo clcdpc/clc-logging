@@ -312,16 +312,52 @@ public sealed class HostPolicyAndOwnershipTests
     }
 
     [TestMethod]
-    public async Task AmbiguousProviderAliasesFailClosedUntilTheNativeRefresh()
+    public async Task ScopeReenablementTakesEffectBeforeNativeRefresh()
+    {
+        using var fixture = new LoggingFixture(options => options.Layout = new SimpleLayout("${message}|${scopeproperty:Context}"));
+        var retained = new ExternalScopeRecorder();
+        using var blocking = new BlockingProvider();
+        var (builder, monitor) = PrepareBlockedScopeTest(fixture, blocking);
+        monitor.Read = () => new LoggerFilterOptions { MinLevel = LogLevel.Information, CaptureScopes = false };
+        using var host = builder.Build();
+        var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        factory.AddProvider(retained);
+        var logger = factory.CreateLogger("ReenabledScopes");
+        using (logger.BeginScope("disabled"))
+        {
+            logger.LogInformation("before");
+            Assert.IsNull(retained.RecordedScope);
+        }
+
+        await WithBlockedNativeRefresh(blocking, factory, fixture.Logging.Logger, monitor, () =>
+        {
+            monitor.Notify(new LoggerFilterOptions { MinLevel = LogLevel.Information, CaptureScopes = true }, Options.DefaultName);
+            using var property = logger.BeginScope(new Dictionary<string, object?> { ["Context"] = "enabled property" });
+            using var scope = logger.BeginScope("enabled scope");
+            logger.LogInformation("during refresh");
+            Assert.AreEqual("enabled scope", retained.RecordedScope);
+        });
+
+        CollectionAssert.AreEqual(new[] { "before|", "during refresh|enabled property" }, fixture.Lines());
+        host.Dispose();
+        Assert.IsTrue(retained.Disposed);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task AmbiguousProviderAliasesFailClosedUntilTheNativeRefresh(bool addAfterBuild)
     {
         using var fixture = new LoggingFixture();
         using var allowed = CreateAliasedProvider("AllowedProbe");
         using var denied = CreateAliasedProvider("DeniedProbe");
         using var blocking = new BlockingProvider();
         var (builder, monitor) = PrepareBlockedScopeTest(fixture, blocking);
-        builder.Logging.AddProvider(allowed).AddProvider(denied);
+        builder.Logging.AddProvider(allowed);
+        if (!addAfterBuild) { builder.Logging.AddProvider(denied); }
         using var host = builder.Build();
         var factory = host.Services.GetRequiredService<ILoggerFactory>();
+        if (addAfterBuild) { factory.AddProvider(denied); }
         var logger = factory.CreateLogger("AliasSelection");
 
         await WithBlockedNativeRefresh(blocking, factory, fixture.Logging.Logger, monitor, () =>
@@ -358,7 +394,12 @@ public sealed class HostPolicyAndOwnershipTests
         try
         {
             await blocking.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            dispatching = Task.Run(() => monitor.Notify(new LoggerFilterOptions { MinLevel = LogLevel.Trace }, Options.DefaultName));
+            var captureScopes = monitor.CurrentValue.CaptureScopes;
+            dispatching = Task.Run(() => monitor.Notify(new LoggerFilterOptions
+            {
+                MinLevel = LogLevel.Trace,
+                CaptureScopes = captureScopes
+            }, Options.DefaultName));
             Assert.IsTrue(SpinWait.SpinUntil(() => startup.IsEnabled(LogLevel.Trace), TimeSpan.FromSeconds(10)));
             Assert.IsFalse(dispatching.IsCompleted);
             afterBlock();
@@ -653,9 +694,10 @@ public sealed class HostPolicyAndOwnershipTests
     {
         private IExternalScopeProvider? _scopes;
         public string? RecordedScope { get; private set; }
+        public bool Disposed { get; private set; }
         public void SetScopeProvider(IExternalScopeProvider scopeProvider) => _scopes = scopeProvider;
         public ILogger CreateLogger(string categoryName) => this;
-        public void Dispose() { }
+        public void Dispose() => Disposed = true;
         public bool IsEnabled(LogLevel logLevel) => true;
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 

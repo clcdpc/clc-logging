@@ -31,10 +31,10 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
             if (_current is null) { ApplyStartupPolicy(initial); }
         }
 
-        var providers = providersPolicy.PrepareProviders(services.GetServices<ILoggerProvider>());
+        var providers = services.GetServices<ILoggerProvider>().Select(provider => providersPolicy.PrepareProvider(provider, owned: false)).ToArray();
         var options = services.GetService<IOptions<LoggerFactoryOptions>>();
-        var scopes = providersPolicy.PrepareExternalScopes(providers, options, services.GetService<IExternalScopeProvider>());
-        var factory = new LoggerFactory(providers, this, options, scopes);
+        var scopes = providersPolicy.PrepareExternalScopes(options, services.GetService<IExternalScopeProvider>());
+        var factory = new HostLoggerFactory(providers, this, options, scopes, providersPolicy);
         try
         {
             lock (_sync)
@@ -139,6 +139,19 @@ internal sealed class HostFilters(IOptionsMonitor<LoggerFilterOptions> applicati
             }
             try { subscription?.Dispose(); }
             finally { providersPolicy.Close(); }
+        }
+    }
+
+    // LoggerFactory owns providers added through ILoggerFactory. Prepare them before native
+    // registration so they participate in live scope checks and alias collision detection.
+    private sealed class HostLoggerFactory(ILoggerProvider[] providers, HostFilters filters,
+        IOptions<LoggerFactoryOptions>? options, IExternalScopeProvider scopes, HostProviderPolicy policy)
+        : LoggerFactory(providers, filters, options, scopes), ILoggerFactory
+    {
+        void ILoggerFactory.AddProvider(ILoggerProvider provider)
+        {
+            ArgumentNullException.ThrowIfNull(provider);
+            base.AddProvider(policy.PrepareProvider(provider, owned: true));
         }
     }
 
