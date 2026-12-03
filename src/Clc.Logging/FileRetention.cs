@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using NLog.Common;
 using NLog.Targets;
 
@@ -7,8 +8,15 @@ namespace Clc.Logging;
 // NLog rolls and writes the files. Its native retention wildcard is wider than our filename convention.
 internal sealed class FileRetention(string directory, string applicationName) : FileLifecycleHooks
 {
+    internal const string LockFileName = ".clc-logging-writer.lock";
+    private const int LockExclusive = 2;
+    private const int LockNonBlocking = 4;
     private readonly string _prefix = applicationName + "-";
     private readonly HashSet<string> _openFiles = new(StringComparer.Ordinal);
+    private readonly object _leaseLock = new();
+    private FileStream? _lease;
+    private bool _closing;
+    private int _activeWrites;
     private int _retentionDays;
     private int _maxArchives;
     private FileTarget? _startupReset;
@@ -17,6 +25,7 @@ internal sealed class FileRetention(string directory, string applicationName) : 
 
     public override void OnTargetInitialize(FileTarget target)
     {
+        _closing = false;
         _retentionDays = target.MaxArchiveDays;
         _maxArchives = target.MaxArchiveFiles;
         _deleteOnStartup = target.DeleteOldFileOnStartup;
@@ -37,6 +46,11 @@ internal sealed class FileRetention(string directory, string applicationName) : 
         target.MaxArchiveFiles = _maxArchives;
         target.DeleteOldFileOnStartup = _deleteOnStartup;
         _startupReset = null;
+        lock (_leaseLock)
+        {
+            _closing = true;
+            ReleaseIfClosed();
+        }
     }
 
     public override Stream OnFileOpened(string filePath, Stream underlyingStream)
@@ -47,14 +61,71 @@ internal sealed class FileRetention(string directory, string applicationName) : 
             target.MaxArchiveFiles = _maxArchives == 0 ? 0 : -1;
             _startupReset = null;
         }
-        if (Path.GetDirectoryName(filePath) == directory && IsOwned(Path.GetFileName(filePath), out var date, out var sequence) && _openFiles.Add(filePath))
+        var firstOpen = _openFiles.Add(filePath);
+        if (firstOpen && Path.GetDirectoryName(filePath) == directory && IsOwned(Path.GetFileName(filePath), out var date, out var sequence))
         {
             CleanArchives(reset, date, sequence);
         }
         return underlyingStream;
     }
 
-    public override void OnFileClosed(string filePath) => _openFiles.Remove(filePath);
+    public override void OnFileClosed(string filePath)
+    {
+        lock (_leaseLock)
+        {
+            _openFiles.Remove(filePath);
+            ReleaseIfClosed();
+        }
+    }
+
+    internal void BeginWrite()
+    {
+        lock (_leaseLock)
+        {
+            if (_lease is null)
+            {
+                Directory.CreateDirectory(directory);
+                var lease = new FileStream(Path.Combine(directory, LockFileName), FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite, FileShare.ReadWrite);
+                try
+                {
+                    if (OperatingSystem.IsWindows()) { lease.Lock(0, 1); }
+                    else if (Flock(lease.SafeFileHandle.DangerousGetHandle().ToInt32(), LockExclusive | LockNonBlocking) != 0)
+                    {
+                        throw new IOException("The conventional file writer is unavailable.");
+                    }
+                    _lease = lease;
+                }
+                catch
+                {
+                    lease.Dispose();
+                    throw;
+                }
+            }
+            _activeWrites++;
+        }
+    }
+
+    internal void EndWrite()
+    {
+        lock (_leaseLock)
+        {
+            _activeWrites--;
+            ReleaseIfClosed();
+        }
+    }
+
+    private void ReleaseIfClosed()
+    {
+        if (!_closing || _activeWrites != 0 || _openFiles.Count != 0) { return; }
+        var lease = _lease;
+        _lease = null;
+        lease?.Dispose();
+    }
+
+    // Unix flock is tied to this open file description; FileStream.Lock uses process-wide fcntl locks there.
+    [DllImport("libc", EntryPoint = "flock", SetLastError = true)]
+    private static extern int Flock(int handle, int operation);
 
     private void CleanArchives(bool reset, DateOnly activeDate, int activeSequence)
     {

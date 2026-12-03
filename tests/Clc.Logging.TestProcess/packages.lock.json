@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net10.0": {
+      "Clc.Configuration": {
+        "type": "Transitive",
+        "resolved": "0.1.0-beta.5",
+        "contentHash": "42fUrWLftqLz6J/fPX+6ds2nLVsSZhHMj/kb81X9mt5Z0dn3v0dvS2NXEdp+58enuxDrA4Vo5Lhlq1nuFvicSg=="
+      },
+      "NLog": {
+        "type": "Transitive",
+        "resolved": "6.2.2",
+        "contentHash": "Hoxigm/d7wY/+y4y2ILF2ERSojhxgLd8ASBZQbrnm52jB5NHkF4AWW5tZzMxJ/HTOp0bLwClGOokrA31iSXuMA=="
+      },
+      "NLog.Extensions.Logging": {
+        "type": "Transitive",
+        "resolved": "6.3.0",
+        "contentHash": "ZTgiFC5LrNp32CrgqfOf2CIQmfIVEh2/E2IknNu1c/AofW/Gi7J+rEpIa7yAJoH+BTb1RX13D3XZ4HB0LKzT5A==",
+        "dependencies": {
+          "NLog": "6.2.2"
+        }
+      },
+      "clc.logging": {
+        "type": "Project",
+        "dependencies": {
+          "Clc.Configuration": "[0.1.0-beta.5, )",
+          "NLog": "[6.2.2, )",
+          "NLog.Extensions.Logging": "[6.3.0, )"
+        }
+      }
+    }
+  }
+}

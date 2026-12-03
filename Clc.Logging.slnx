@@ -1,4 +1,7 @@
 <Solution>
   <Folder Name="/src/"><Project Path="src/Clc.Logging/Clc.Logging.csproj" /></Folder>
-  <Folder Name="/tests/"><Project Path="tests/Clc.Logging.Tests/Clc.Logging.Tests.csproj" /></Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Clc.Logging.Tests/Clc.Logging.Tests.csproj" />
+    <Project Path="tests/Clc.Logging.TestProcess/Clc.Logging.TestProcess.csproj" />
+  </Folder>
 </Solution>

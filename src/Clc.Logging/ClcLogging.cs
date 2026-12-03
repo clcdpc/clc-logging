@@ -339,7 +339,8 @@ public sealed class ClcLogging : IDisposable
         Target target = stderr;
         if (!bootstrap && options.File.Enabled)
         {
-            var file = new FileTarget(new FileRetention(DirectoryPath, ApplicationName))
+            var retention = new FileRetention(DirectoryPath, ApplicationName);
+            var file = new FileTarget(retention)
             {
                 Name = "file",
                 FileName = ConventionalFileName(),
@@ -358,8 +359,9 @@ public sealed class ClcLogging : IDisposable
                 OpenFileCacheSize = 1
             };
             configuration.AddTarget(file);
+            var writer = new FileWriterGate(retention) { WrappedTarget = file };
             var fallback = new FallbackGroupTarget("file-with-stderr-fallback") { ReturnToFirstOnSuccess = true };
-            fallback.Targets.Add(file);
+            fallback.Targets.Add(writer);
             fallback.Targets.Add(stderr);
             target = fallback;
         }

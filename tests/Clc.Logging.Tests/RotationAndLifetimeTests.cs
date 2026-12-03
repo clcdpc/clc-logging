@@ -276,7 +276,7 @@ public sealed class RotationAndLifetimeTests
             host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("App").LogDebug("enabled again");
             host.Dispose();
             logging.Dispose();
-            var path = Directory.GetFiles(Path.Combine(application, "Logs")).Single();
+            var path = Directory.GetFiles(Path.Combine(application, "Logs"), "*.log").Single();
             StringAssert.StartsWith(Path.GetFileName(path), "literal-${level}-");
             StringAssert.Contains(File.ReadAllText(path), "enabled again");
             Assert.IsFalse(File.ReadAllText(path).Contains("hidden", StringComparison.Ordinal));
