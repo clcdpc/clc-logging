@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -10,33 +11,15 @@ namespace Clc.Logging.Tests;
 public sealed class RotationAndLifetimeTests
 {
     [TestMethod]
-    [DataRow(1)]
-    [DataRow(3)]
-    public void SizeRolloverAppliesFileCap(int cap)
+    public void SameDayWritesAppendToOneFileInOrder()
     {
         using var fixture = new LoggingFixture();
-        using var host = fixture.Build(new() { ["Logging:File:MaxFileSizeBytes"] = "1024", ["Logging:File:MaxArchiveFiles"] = cap.ToString(System.Globalization.CultureInfo.InvariantCulture) });
+        using var host = fixture.Build();
         var logger = host.Services.GetRequiredService<ILogger<RotationAndLifetimeTests>>();
-        for (var i = 0; i < 30; i++) { logger.LogInformation("Event {Index} {Payload}", i, new string('x', 600)); }
-        var files = Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log");
-        Assert.AreEqual(cap, files.Length);
-        if (cap == 1) { Assert.AreEqual(fixture.TodayFile, files.Single()); }
-        var records = fixture.Messages();
-        Assert.IsTrue(records.Length < 30);
-        Assert.IsTrue(records.Any(record => record.StartsWith("Event 29 ", StringComparison.Ordinal)));
-    }
-
-    [TestMethod]
-    public void SizeRolloverWithoutRetentionLossPreservesEveryEvent()
-    {
-        using var fixture = new LoggingFixture();
-        using var host = fixture.Build(new() { ["Logging:File:MaxFileSizeBytes"] = "1024" });
-        var logger = host.Services.GetRequiredService<ILogger<RotationAndLifetimeTests>>();
-        for (var i = 0; i < 12; i++) { logger.LogInformation("Event {Index} {Payload}", i, new string('x', 700)); }
-        var files = Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log");
-        Assert.IsTrue(files.Length > 1);
-        Assert.IsTrue(files.Any(path => System.Text.RegularExpressions.Regex.IsMatch(path, @"\.\d{3}\.log$")));
-        CollectionAssert.AreEquivalent(Enumerable.Range(0, 12).ToArray(), fixture.Messages().Select(record => int.Parse(record.Split(' ')[1], System.Globalization.CultureInfo.InvariantCulture)).ToArray());
+        var payload = new string('x', 600);
+        for (var i = 0; i < 30; i++) { logger.LogInformation("Event {Index} {Payload}", i, payload); }
+        Assert.AreEqual(fixture.TodayFile, Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log").Single());
+        CollectionAssert.AreEqual(Enumerable.Range(0, 30).Select(i => $"Event {i} {payload}").ToArray(), fixture.Messages());
     }
 
     [TestMethod]
@@ -44,23 +27,20 @@ public sealed class RotationAndLifetimeTests
     [DataRow("rec[0]+.${level}")]
     public void AgeRetentionRemovesOnlyExpiredConventionalFiles(string app)
     {
-        // Unix also permits wildcard characters in the actual filename.
+        // Unix also permits wildcard characters in the directory name.
         if (!OperatingSystem.IsWindows() && app.Contains('[')) { app += "*?"; }
         using var fixture = new LoggingFixture(applicationName: app);
         var directory = Directory.CreateDirectory(fixture.Logging.DirectoryPath);
-        var expired = new[] { $"{app}-2000-02-29.log", $"{app}-2000-01-01.001.log", $"{app}-2000-01-01.1000.log" };
+        var expired = new[] { "2000-02-29.log", "2000-01-01.log" };
         var unrelated = new[]
         {
-            $"{app}-notes.log", $"{app}-other-2000-01-01.log", $"{app}s-2000-01-01.log", "other-app-2000-01-01.log",
-            $"{app}-2001-02-29.log", $"{app}-2000-1-01.log", $"{app}-2000-01-01.01.log",
-            $"{app}-2000-01-01.000.log", $"{app}-2000-01-01.0001.log", $"{app}-2000-01-01.001x.log"
+            "notes.log", $"{app}-2000-01-01.log", $"{app}-2000-01-01.001.log", "2000-01-01.001.log",
+            "2001-02-29.log", "2000-1-01.log", "2000-01-02.LOG", "2000-01-03.txt"
         };
         foreach (var name in expired.Concat(unrelated).Append(Path.GetFileName(fixture.TodayFile)))
         {
             var path = Path.Combine(directory.FullName, name);
             File.WriteAllText(path, name + Environment.NewLine);
-            File.SetCreationTimeUtc(path, DateTime.UtcNow.AddDays(-40));
-            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-40));
         }
         using (var host = fixture.Build()) { fixture.Logging.Logger.LogInformation("current"); }
         fixture.Logging.Dispose();
@@ -72,17 +52,19 @@ public sealed class RotationAndLifetimeTests
     }
 
     [TestMethod]
-    public void RestartAppendsToAnUnderSizeDailyFile()
+    public void RestartAppendsPastTheFormerDefaultSizeLimit()
     {
         using var fixture = new LoggingFixture();
         Directory.CreateDirectory(fixture.Logging.DirectoryPath);
-        File.WriteAllText(fixture.TodayFile, "previous daily entry\n");
-        var archive = Path.ChangeExtension(fixture.TodayFile, ".001.log");
-        File.WriteAllText(archive, "previous archive");
+        const long previousSize = 50 * 1024 * 1024 + 1;
+        using (var file = File.Create(fixture.TodayFile)) { file.SetLength(previousSize); }
         using (var host = fixture.Build()) { fixture.Logging.Logger.LogInformation("after restart"); }
         fixture.Logging.Dispose();
-        StringAssert.Contains(File.ReadAllText(fixture.TodayFile), "after restart");
-        Assert.AreEqual("previous archive", File.ReadAllText(archive));
+        Assert.AreEqual(fixture.TodayFile, Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log").Single());
+        using var stream = File.OpenRead(fixture.TodayFile);
+        stream.Position = previousSize;
+        using var reader = new StreamReader(stream);
+        StringAssert.Contains(reader.ReadToEnd(), "after restart");
     }
 
     [TestMethod]
@@ -94,53 +76,96 @@ public sealed class RotationAndLifetimeTests
             config = configuration;
             configuration.FindTargetByName<NLog.Targets.FileTarget>("file")!.OpenFileCacheSize = 3;
         });
-        using var host = fixture.Build(new() { ["Logging:File:MaxArchiveFiles"] = "1" });
+        using var host = fixture.Build(new() { ["Logging:File:RetentionDays"] = "1" });
         var logger = config!.LogFactory.GetLogger("App");
         for (var day = 1; day <= 3; day++)
         {
-            logger.Log(new NLog.LogEventInfo(NLog.LogLevel.Info, "App", $"day {day}") { TimeStamp = new DateTime(2026, 1, day) });
+            logger.Log(new NLog.LogEventInfo(NLog.LogLevel.Info, "App", $"day {day}") { TimeStamp = new DateTime(2000, 1, day) });
         }
         CollectionAssert.AreEquivalent(new[] { "day 1", "day 2", "day 3" }, fixture.Messages());
     }
 
     [TestMethod]
-    public void StartupDeletionOnlyResetsOwnedLogs()
-    {
-        using var fixture = new LoggingFixture(options => options.ConfigureNLog = configuration =>
-            configuration.FindTargetByName<NLog.Targets.FileTarget>("file")!.DeleteOldFileOnStartup = true);
-        var directory = Directory.CreateDirectory(fixture.Logging.DirectoryPath);
-        var unrelated = Path.Combine(directory.FullName, "test-app-notes.log");
-        var old = Path.Combine(directory.FullName, "test-app-2000-01-01.log");
-        File.WriteAllText(unrelated, "operator notes");
-        File.WriteAllText(old, "old daily file");
-        File.WriteAllText(fixture.TodayFile, "old active file");
-        using (var host = fixture.Build()) { fixture.Logging.Logger.LogInformation("fresh"); }
-        fixture.Logging.Dispose();
-        Assert.AreEqual("operator notes", File.ReadAllText(unrelated));
-        Assert.IsFalse(File.Exists(old));
-        var line = File.ReadAllLines(fixture.TodayFile).Single();
-        StringAssert.EndsWith(line, " - fresh");
-    }
-
-    [TestMethod]
-    public void ArchiveCapCountsOnlyOwnedArchives()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void StartupDeletionOnlyResetsOwnedLogs(bool wrapFileName)
     {
         using var fixture = new LoggingFixture(options => options.ConfigureNLog = configuration =>
         {
-            var target = configuration.FindTargetByName<NLog.Targets.FileTarget>("file")!;
-            Assert.AreEqual(300, target.MaxArchiveFiles);
-            target.MaxArchiveFiles = 2;
-        }, applicationName: "records");
+            var file = configuration.FindTargetByName<NLog.Targets.FileTarget>("file")!;
+            if (wrapFileName) { file.FileName = new NLog.Layouts.CompoundLayout { Layouts = { file.FileName } }; }
+            file.DeleteOldFileOnStartup = true;
+            file.KeepFileOpen = false;
+        });
+        var directory = Directory.CreateDirectory(fixture.Logging.DirectoryPath);
+        var unrelated = Path.ChangeExtension(fixture.TodayFile, ".001.log");
+        var notes = Path.Combine(directory.FullName, "notes.log");
+        var old = Path.Combine(directory.FullName, DateTime.Today.AddDays(-1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".log");
+        File.WriteAllText(unrelated, "operator notes");
+        File.WriteAllText(notes, "more notes");
+        File.WriteAllText(old, "old daily file");
+        File.WriteAllText(fixture.TodayFile, "old active file");
+        using (var host = fixture.Build())
+        {
+            fixture.Logging.Logger.LogInformation("fresh");
+            fixture.Logging.Logger.LogInformation("second");
+        }
+        fixture.Logging.Dispose();
+        Assert.AreEqual("operator notes", File.ReadAllText(unrelated));
+        Assert.AreEqual("more notes", File.ReadAllText(notes));
+        Assert.IsFalse(File.Exists(old));
+        var lines = File.ReadAllLines(fixture.TodayFile);
+        Assert.AreEqual(2, lines.Length);
+        StringAssert.EndsWith(lines[0], " - fresh");
+        StringAssert.EndsWith(lines[1], " - second");
+    }
+
+    [TestMethod]
+    [DataRow("custom.log")]
+    [DataRow("other/2000-01-01.log")]
+    public void CustomStartupPathResetsOnlyTheRequestedFile(string relativePath)
+    {
+        string? output = null;
+        using var fixture = new LoggingFixture(options => options.ConfigureNLog = configuration =>
+        {
+            var file = configuration.FindTargetByName<NLog.Targets.FileTarget>("file")!;
+            file.FileName = NLog.Layouts.Layout.FromLiteral(output!);
+            file.DeleteOldFileOnStartup = true;
+        });
+        output = Path.GetFullPath(relativePath, fixture.Logging.DirectoryPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(output)!);
+        var numbered = Path.ChangeExtension(output, ".001.log");
+        File.WriteAllText(output, "previous");
+        File.WriteAllText(numbered, "numbered");
+        File.WriteAllText(fixture.TodayFile, "daily");
+        using (var host = fixture.Build()) { fixture.Logging.Logger.LogInformation("fresh"); }
+        fixture.Logging.Dispose();
+        Assert.AreEqual("numbered", File.ReadAllText(numbered));
+        Assert.AreEqual("daily", File.ReadAllText(fixture.TodayFile));
+        StringAssert.EndsWith(File.ReadAllLines(output).Single(), " - fresh");
+    }
+
+    [TestMethod]
+    public void RetentionUsesFilenameDatesAndKeepsTheCutoffDay()
+    {
+        using var fixture = new LoggingFixture();
         var directory = fixture.Logging.DirectoryPath;
         Directory.CreateDirectory(directory);
-        var archives = new[] { "records-2000-01-01.log", "records-2000-01-02.999.log", "records-2000-01-02.1000.log" };
-        var unrelated = new[] { "records-notes.log", "records-other-2000-01-01.log", "records-2000-13-01.123.log" };
-        foreach (var name in archives.Concat(unrelated)) { File.WriteAllText(Path.Combine(directory, name), name); }
-        using var host = fixture.Build();
+        var today = DateTime.Today;
+        string LogPath(int offset) => Path.Combine(directory, today.AddDays(offset).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".log");
+        File.WriteAllText(LogPath(-3), "recently restored");
+        var retained = new[] { LogPath(-2), LogPath(-1), LogPath(1) };
+        foreach (var path in retained)
+        {
+            File.WriteAllText(path, "keep");
+            File.SetCreationTimeUtc(path, DateTime.UtcNow.AddDays(-40));
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-40));
+        }
+
+        using var host = fixture.Build(new() { ["Logging:File:RetentionDays"] = "2" });
         fixture.Logging.Logger.LogInformation("current");
-        Assert.IsFalse(File.Exists(Path.Combine(directory, archives[0])));
-        foreach (var name in archives.Skip(1).Concat(unrelated)) { Assert.AreEqual(name, File.ReadAllText(Path.Combine(directory, name))); }
-        Assert.IsTrue(File.Exists(fixture.TodayFile));
+        Assert.IsFalse(File.Exists(LogPath(-3)));
+        foreach (var path in retained) { Assert.AreEqual("keep", File.ReadAllText(path)); }
     }
 
     [TestMethod]
@@ -277,7 +302,7 @@ public sealed class RotationAndLifetimeTests
             host.Dispose();
             logging.Dispose();
             var path = Directory.GetFiles(Path.Combine(application, "Logs"), "*.log").Single();
-            StringAssert.StartsWith(Path.GetFileName(path), "literal-${level}-");
+            Assert.AreEqual(DateTime.Today.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) + ".log", Path.GetFileName(path));
             StringAssert.Contains(File.ReadAllText(path), "enabled again");
             Assert.IsFalse(File.ReadAllText(path).Contains("hidden", StringComparison.Ordinal));
         }

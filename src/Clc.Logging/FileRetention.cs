@@ -5,47 +5,41 @@ using NLog.Targets;
 
 namespace Clc.Logging;
 
-// NLog rolls and writes the files. Its native retention wildcard is wider than our filename convention.
-internal sealed class FileRetention(string directory, string applicationName) : FileLifecycleHooks
+// NLog's native retention wildcard is wider than our daily filename convention.
+internal sealed class FileRetention(string directory) : FileLifecycleHooks
 {
     internal const string LockFileName = ".clc-logging-writer.lock";
     private const int LockExclusive = 2;
     private const int LockNonBlocking = 4;
-    private readonly string _prefix = applicationName + "-";
     private readonly HashSet<string> _openFiles = new(StringComparer.Ordinal);
     private readonly object _leaseLock = new();
     private FileStream? _lease;
     private bool _closing;
     private int _activeWrites;
     private int _retentionDays;
-    private int _maxArchives;
-    private FileTarget? _startupReset;
+    private (FileTarget Target, int OriginalLimit)? _startupReset;
     private bool _deleteOnStartup;
-    private bool _rollDailyInPlace;
 
     public override void OnTargetInitialize(FileTarget target)
     {
         _closing = false;
         _retentionDays = target.MaxArchiveDays;
-        _maxArchives = target.MaxArchiveFiles;
-        _deleteOnStartup = target.DeleteOldFileOnStartup;
-        _startupReset = _deleteOnStartup ? target : null;
-        // With a one-file cap, NLog keeps the daily name across size rollovers.
-        _rollDailyInPlace = _maxArchives == 1 && target.ArchiveFileName is null;
-        if (_rollDailyInPlace) { target.ArchiveFileName = target.FileName; }
-        // With startup deletion disabled, NLog's zero-archive mode resets only the exact output path.
-        target.DeleteOldFileOnStartup = false;
         target.MaxArchiveDays = 0;
-        target.MaxArchiveFiles = _deleteOnStartup || _maxArchives == 0 ? 0 : -1;
+        _deleteOnStartup = target.DeleteOldFileOnStartup;
+        if (_deleteOnStartup)
+        {
+            // Use NLog's exact-path reset for the first open instead of its startup wildcard.
+            _startupReset = (target, target.MaxArchiveFiles);
+            target.DeleteOldFileOnStartup = false;
+            target.MaxArchiveFiles = 0;
+        }
     }
 
     public override void OnTargetClose(FileTarget target)
     {
-        if (_rollDailyInPlace) { target.ArchiveFileName = null; }
         target.MaxArchiveDays = _retentionDays;
-        target.MaxArchiveFiles = _maxArchives;
+        FinishStartupReset();
         target.DeleteOldFileOnStartup = _deleteOnStartup;
-        _startupReset = null;
         lock (_leaseLock)
         {
             _closing = true;
@@ -55,18 +49,21 @@ internal sealed class FileRetention(string directory, string applicationName) : 
 
     public override Stream OnFileOpened(string filePath, Stream underlyingStream)
     {
-        var reset = _startupReset is not null;
-        if (_startupReset is { } target)
-        {
-            target.MaxArchiveFiles = _maxArchives == 0 ? 0 : -1;
-            _startupReset = null;
-        }
+        var reset = FinishStartupReset();
         var firstOpen = _openFiles.Add(filePath);
-        if (firstOpen && Path.GetDirectoryName(filePath) == directory && IsOwned(Path.GetFileName(filePath), out var date, out var sequence))
+        if (firstOpen && Path.GetDirectoryName(filePath) == directory && IsOwned(Path.GetFileName(filePath), out _))
         {
-            CleanArchives(reset, date, sequence);
+            CleanArchives(reset);
         }
         return underlyingStream;
+    }
+
+    private bool FinishStartupReset()
+    {
+        if (_startupReset is not { } reset) { return false; }
+        reset.Target.MaxArchiveFiles = reset.OriginalLimit;
+        _startupReset = null;
+        return true;
     }
 
     public override void OnFileClosed(string filePath)
@@ -127,46 +124,26 @@ internal sealed class FileRetention(string directory, string applicationName) : 
     [DllImport("libc", EntryPoint = "flock", SetLastError = true)]
     private static extern int Flock(int handle, int operation);
 
-    private void CleanArchives(bool reset, DateOnly activeDate, int activeSequence)
+    private void CleanArchives(bool reset)
     {
-        var today = DateTime.Today;
-        var sizeRollover = activeSequence > 0;
-        var archives = new List<(FileInfo File, DateTime Created, DateOnly Date, int Sequence)>();
+        if (!reset && _retentionDays <= 0) { return; }
+        var cutoff = DateOnly.FromDateTime(DateTime.Today).DayNumber - _retentionDays;
         foreach (var file in new DirectoryInfo(directory).EnumerateFiles())
         {
-            if (_openFiles.Contains(file.FullName) || !IsOwned(file.Name, out var date, out var sequence)) { continue; }
-            if (_rollDailyInPlace && date == activeDate && sequence > 0) { sizeRollover = true; }
-            var created = file.CreationTime;
-            // Some Unix filesystems expose no usable birth time.
-            if (!OperatingSystem.IsWindows() && created.Year < 1980) { created = file.LastWriteTime; }
-            archives.Add((file, created.Date, date, sequence));
-        }
-
-        // A size rollover reserves one slot for the active file.
-        var count = sizeRollover ? 1 : 0;
-        foreach (var archive in archives.OrderByDescending(a => a.Created)
-                     .ThenByDescending(a => a.Date).ThenByDescending(a => a.Sequence))
-        {
-            count++;
-            var expired = _retentionDays > 0 && (today - archive.Created).Days > _retentionDays;
-            if (!reset && !expired && (_maxArchives < 0 || count <= _maxArchives)) { continue; }
-            try { archive.File.Delete(); }
+            if (_openFiles.Contains(file.FullName) || !IsOwned(file.Name, out var date)) { continue; }
+            if (!reset && date.DayNumber >= cutoff) { continue; }
+            try { file.Delete(); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                InternalLogger.Warn(ex, "Could not delete log archive {0}", archive.File.FullName);
+                InternalLogger.Warn(ex, "Could not delete log archive {0}", file.FullName);
             }
         }
     }
 
-    private bool IsOwned(string name, out DateOnly date, out int sequence)
+    private static bool IsOwned(string name, out DateOnly date)
     {
         date = default;
-        sequence = 0;
-        if (!name.StartsWith(_prefix, StringComparison.Ordinal) || !name.EndsWith(".log", StringComparison.Ordinal)) { return false; }
-        var parts = name[_prefix.Length..^4].Split('.');
-        if (!DateOnly.TryParseExact(parts[0], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date)) { return false; }
-        return parts.Length == 1 || (parts.Length == 2 &&
-            int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out sequence) &&
-            sequence > 0 && parts[1] == sequence.ToString("000", CultureInfo.InvariantCulture));
+        return name.Length == 14 && name.EndsWith(".log", StringComparison.Ordinal) &&
+            DateOnly.TryParseExact(name.AsSpan(0, 10), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
     }
 }

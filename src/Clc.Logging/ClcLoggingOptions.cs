@@ -56,9 +56,7 @@ public sealed class ClcLoggingOptions
                     if (!bool.TryParse(setting.Value, out var enabled)) { throw Invalid(setting.Path, "must be true or false"); }
                     File.Enabled = enabled;
                     break;
-                case "MAXFILESIZEBYTES": File.MaxFileSizeBytes = ReadInteger(setting); break;
                 case "RETENTIONDAYS": File.RetentionDays = ReadInt32(setting); break;
-                case "MAXARCHIVEFILES": File.MaxArchiveFiles = ReadInt32(setting); break;
                 default: throw Invalid(setting.Path, "is not a supported file setting");
             }
         }
@@ -79,9 +77,7 @@ public sealed class ClcLoggingOptions
 
     private void Validate()
     {
-        if (File.MaxFileSizeBytes is < 1024 or > 1024L * 1024 * 1024) { throw Invalid("Logging:File:MaxFileSizeBytes", "must be between 1024 and 1073741824 bytes"); }
         if (File.RetentionDays is < 1 or > 3650) { throw Invalid("Logging:File:RetentionDays", "must be between 1 and 3650"); }
-        if (File.MaxArchiveFiles is < 1 or > 10000) { throw Invalid("Logging:File:MaxArchiveFiles", "must be between 1 and 10000"); }
         if (FlushTimeout <= TimeSpan.Zero || FlushTimeout > TimeSpan.FromMinutes(1)) { throw Invalid(nameof(FlushTimeout), "must be greater than zero and at most one minute"); }
         foreach (var (category, level) in LogLevels)
         {
@@ -145,15 +141,9 @@ public sealed class ClcLoggingOptions
         if (string.IsNullOrWhiteSpace(section.Value) || section.GetChildren().Any()) { throw Invalid(section.Path, "must be a non-null scalar value"); }
     }
 
-    private static long ReadInteger(IConfigurationSection section) =>
-        long.TryParse(section.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var value)
-            ? value : throw Invalid(section.Path, "must be an integer");
-
-    private static int ReadInt32(IConfigurationSection section)
-    {
-        var value = ReadInteger(section);
-        return value is >= int.MinValue and <= int.MaxValue ? (int)value : throw Invalid(section.Path, "is out of range");
-    }
+    private static int ReadInt32(IConfigurationSection section) =>
+        int.TryParse(section.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var value)
+            ? value : throw Invalid(section.Path, "must be a 32-bit integer");
 
     private static InvalidOperationException Invalid(string path, string reason) => new($"{path} {reason}.");
 }
@@ -161,7 +151,6 @@ public sealed class ClcLoggingOptions
 public sealed class ClcFileLoggingOptions
 {
     public bool Enabled { get; set; } = true;
-    public long MaxFileSizeBytes { get; set; } = 50 * 1024 * 1024;
+    /// <summary>Keep today and this many previous local calendar days, based on the log filename.</summary>
     public int RetentionDays { get; set; } = 30;
-    public int MaxArchiveFiles { get; set; } = 300;
 }

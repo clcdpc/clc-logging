@@ -393,17 +393,14 @@ public sealed class ClcLogging : IDisposable
         FileTarget? file = null;
         if (!bootstrap && options.File.Enabled)
         {
-            var retention = new FileRetention(DirectoryPath, ApplicationName);
+            var retention = new FileRetention(DirectoryPath);
             file = new FileTarget(retention)
             {
                 Name = "file",
                 FileName = ConventionalFileName(),
                 Layout = layout,
                 Encoding = new System.Text.UTF8Encoding(false),
-                ArchiveAboveSize = options.File.MaxFileSizeBytes,
-                ArchiveSuffixFormat = ".{0:000}",
                 MaxArchiveDays = options.File.RetentionDays,
-                MaxArchiveFiles = options.File.MaxArchiveFiles,
                 ArchiveOldFileOnStartup = false,
                 DeleteOldFileOnStartup = false,
                 ReplaceFileContentsOnEachWrite = false,
@@ -440,7 +437,7 @@ public sealed class ClcLogging : IDisposable
         if (DirectoryPath.AsSpan().ContainsAny("\0\a\b\f\n\r\t\v\"|<>")) { return Layout.FromMethod(_ => string.Empty); }
         return new CompoundLayout
         {
-            Layouts = { Layout.FromLiteral(Path.Combine(DirectoryPath, ApplicationName + "-")), new SimpleLayout("${shortdate}.log") }
+            Layouts = { Layout.FromLiteral(DirectoryPath + Path.DirectorySeparatorChar), new SimpleLayout("${shortdate}.log") }
         };
     }
 

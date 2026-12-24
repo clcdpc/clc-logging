@@ -3,11 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
-using var logging = ClcLogging.CreateForDirectory(args[0], options =>
-{
-    options.File.MaxFileSizeBytes = 1024;
-    options.File.MaxArchiveFiles = 20;
-});
+using var logging = ClcLogging.CreateForDirectory(args[0]);
 var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
 builder.AddClcLogging(logging);
 using var host = builder.Build();

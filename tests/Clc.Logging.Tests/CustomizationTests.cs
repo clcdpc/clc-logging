@@ -106,14 +106,12 @@ public sealed class CustomizationTests
             optionsCalls++;
             if (optionsCalls == 1)
             {
-                Assert.AreEqual(50 * 1024 * 1024, options.File.MaxFileSizeBytes);
+                Assert.AreEqual(30, options.File.RetentionDays);
                 Assert.IsFalse(options.LogLevels.ContainsKey("App"));
             }
             else
             {
-                Assert.AreEqual(2048, options.File.MaxFileSizeBytes);
                 Assert.AreEqual(2, options.File.RetentionDays);
-                Assert.AreEqual(4, options.File.MaxArchiveFiles);
                 Assert.AreEqual(LogLevel.Debug, options.LogLevels["App"]);
             }
             options.Layout = new SimpleLayout("phase-layout:${message}");
@@ -122,16 +120,14 @@ public sealed class CustomizationTests
                 nativeCalls++;
                 var file = configuration.FindTargetByName<FileTarget>("file");
                 Assert.IsNotNull(file);
-                Assert.AreEqual(2048L, file.ArchiveAboveSize);
+                Assert.AreEqual(0L, file.ArchiveAboveSize);
             };
         });
         Assert.AreEqual(1, optionsCalls);
         Assert.AreEqual(0, nativeCalls);
         using var host = fixture.Build(new()
         {
-            ["Logging:File:MaxFileSizeBytes"] = "2048",
             ["Logging:File:RetentionDays"] = "2",
-            ["Logging:File:MaxArchiveFiles"] = "4",
             ["Logging:LogLevel:App"] = "Debug"
         });
         Assert.AreEqual(2, optionsCalls);
@@ -242,17 +238,12 @@ public sealed class CustomizationTests
         var file = configuration.FindTargetByName<FileTarget>("file");
         Assert.IsNotNull(file);
         Assert.IsFalse(file.Encoding.GetPreamble().Any());
-        Assert.AreEqual(50 * 1024 * 1024L, file.ArchiveAboveSize);
+        Assert.AreEqual(0L, file.ArchiveAboveSize);
         Assert.AreEqual(0, file.MaxArchiveDays);
-        Assert.AreEqual(-1, file.MaxArchiveFiles);
         var logger = configuration.LogFactory.GetLogger("Native.App");
-        var yesterday = DateTime.Today.AddDays(-1).AddHours(12);
-        logger.Log(new NLog.LogEventInfo(NLog.LogLevel.Info, "Native.App", "yesterday") { TimeStamp = yesterday });
-        logger.Log(new NLog.LogEventInfo(NLog.LogLevel.Info, "Native.App", "today") { TimeStamp = DateTime.Today.AddHours(12) });
-        var yesterdayFile = Path.Combine(fixture.Logging.DirectoryPath, $"test-app-{yesterday:yyyy-MM-dd}.log");
-        StringAssert.Contains(File.ReadAllText(yesterdayFile), "yesterday");
-        StringAssert.Contains(fixture.Text(), "today");
-        Assert.IsTrue(File.Exists(fixture.TodayFile));
+        var midnight = DateTime.Today;
+        logger.Log(new NLog.LogEventInfo(NLog.LogLevel.Info, "Native.App", "before midnight") { TimeStamp = midnight.AddSeconds(-1) });
+        logger.Log(new NLog.LogEventInfo(NLog.LogLevel.Info, "Native.App", "at midnight") { TimeStamp = midnight });
         foreach (var utc in new[]
         {
             new DateTime(2026, 3, 8, 6, 59, 0, DateTimeKind.Utc),
@@ -267,6 +258,13 @@ public sealed class CustomizationTests
             Assert.AreEqual(utc, timestamp.UtcDateTime);
             Assert.AreEqual(TimeZoneInfo.Local.GetUtcOffset(utc), timestamp.Offset);
         }
+        host.Dispose();
+        fixture.Logging.Dispose();
+        var first = Path.Combine(fixture.Logging.DirectoryPath, midnight.AddDays(-1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".log");
+        var second = fixture.TodayFile;
+        CollectionAssert.AreEquivalent(new[] { first, second }, Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log"));
+        StringAssert.EndsWith(File.ReadAllLines(first).Single(), " - before midnight");
+        StringAssert.EndsWith(File.ReadAllLines(second).Single(), " - at midnight");
     }
 
     [TestMethod]

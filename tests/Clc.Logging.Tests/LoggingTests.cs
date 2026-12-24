@@ -146,7 +146,7 @@ internal sealed class LoggingFixture : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "Clc.Logging.Tests", Guid.NewGuid().ToString("N"));
     public ClcLogging Logging { get; }
-    public string TodayFile => Path.Combine(Logging.DirectoryPath, $"{Logging.ApplicationName}-{DateTime.Now:yyyy-MM-dd}.log");
+    public string TodayFile => Path.Combine(Logging.DirectoryPath, DateTime.Today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".log");
 
     public LoggingFixture(Action<ClcLoggingOptions>? configure = null, string applicationName = "test-app")
     {

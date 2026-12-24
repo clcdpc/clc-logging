@@ -2,6 +2,12 @@
 
 A lightweight .NET 10 setup library around NLog and Microsoft `ILogger<T>`. It removes repetitive path, file rotation, fallback and host integration code while leaving applications in control of layouts, targets, routing, providers and logging policy. There is no new logger interface, event model or configuration format. Release package versions come from Git tags; local builds default to `0.0.0-local`.
 
+## Upgrading to v0.3.0-beta.1
+
+1. Remove `MaxFileSizeBytes` and `MaxArchiveFiles` from `Logging:File`, including configuration overrides, and remove references to both properties from options callbacks. Rebuild consumers. Either key left in configuration causes registration to fail. The remaining settings are `Enabled` and `RetentionDays`.
+2. Update log collectors and scripts to read `Logs/yyyy-MM-dd.log`, for example `Logs/2026-12-23.log`. Remove any `ConfigureNLog` overrides that add an application prefix or enable size rotation. A day's log can grow without a size limit.
+3. Plan cleanup for existing prefixed and numbered logs. Clc.Logging leaves these files in place. It now determines age from the date in each daily filename, so copying or restoring an old daily log does not extend its retention. With the default of 30 days, cleanup keeps today and the previous 30 local calendar days.
+
 ## Standard application
 
 Reference `Clc.Logging`. Web applications can use their Web SDK host; workers also reference `Microsoft.Extensions.Hosting` to construct a host.
@@ -45,15 +51,19 @@ Entries include local time with milliseconds and UTC offset, uppercase NLog leve
 Files are UTF-8 without a BOM, appended across restarts:
 
 ```text
-<ApplicationDataDirectory>/Logs/<application-name>-yyyy-MM-dd.log
-C:\ProgramData\clc-my-app\Logs\clc-my-app-2026-11-14.log
+<ApplicationDataDirectory>/Logs/yyyy-MM-dd.log
+C:\ProgramData\clc-my-app\Logs\2026-12-23.log
 ```
 
-The last application-directory segment supplies the identity. Size rollover adds a sequence suffix such as `clc-my-app-2026-11-14.001.log`. Existing directory and filename text is literal, including `${...}`. `ClcLogging.CreateForDirectory(absoluteApplicationDataDirectory)` supports an already resolved directory and appends `Logs`.
+NLog appends to one file per local calendar day, including after a restart. The event date determines the filename. File size never triggers a rollover.
 
-NLog handles daily and size rollover. When a write opens a file, retention applies the age and archive-count limits only to this application's dated daily files and numbered archives. Open files are protected. A new numbered file counts toward the cap on size rollover. An individual event may exceed the size limit.
+When a write opens a daily log, cleanup checks closed files named `yyyy-MM-dd.log` in the application's `Logs` directory. It deletes files with a date more than `RetentionDays` days before today in local time. File creation and modification times have no effect.
 
-The package creates `Logs` using existing process permissions. It does not elevate, change ACLs or provision IIS/service identities. One Clc.Logging instance at a time owns conventional file output for an application directory. A persistent `.clc-logging-writer.lock` file holds an OS lock (Windows byte-range lock or Unix `flock`) from the first file write until the file target closes, including daily and size rollover. Leave that file in place; its existence alone does not indicate ownership. During deployment overlap or file-access failure, NLog's `FallbackGroupTarget` sends each affected event to stderr and retries ownership on the next write. After handoff, new events go to the file; stderr events are not replayed. The same fallback applies if NLog would rewrite the directory name, such as a Unix path containing a pipe. Disabled file output goes directly to stderr. File and stderr share the effective layout. Retain stderr to keep overlap events. These locking guarantees are verified on local Windows and Linux filesystems; network-mounted directories and independent custom file targets have not been verified.
+By default, restarting preserves existing logs. Explicitly setting NLog's `DeleteOldFileOnStartup` on the `file` target resets the first output file. If that path is a daily log in the application's `Logs` directory, the reset also removes the other closed daily logs regardless of age. A custom output path outside this convention resets only that file.
+
+`ClcLogging.CreateForDirectory(absoluteApplicationDataDirectory)` appends `Logs` to an already resolved directory. The last application-directory segment supplies the application identity. Directory names are literal, including `${...}`.
+
+The package creates `Logs` using existing process permissions. It does not elevate, change ACLs or provision IIS/service identities. One Clc.Logging instance at a time owns conventional file output for an application directory. A persistent `.clc-logging-writer.lock` file holds an OS lock (Windows byte-range lock or Unix `flock`) from the first file write until the file target closes, including daily rollover. Leave that file in place; its existence alone does not indicate ownership. During deployment overlap or file-access failure, NLog's `FallbackGroupTarget` sends each affected event to stderr and retries ownership on the next write. After handoff, new events go to the file; stderr events are not replayed. The same fallback applies if NLog would rewrite the directory name, such as a Unix path containing a pipe. Disabled file output goes directly to stderr. File and stderr share the effective layout. Retain stderr to keep overlap events. These locking guarantees are verified on local Windows and Linux filesystems; network-mounted directories and independent custom file targets have not been verified.
 
 ## Native customization
 
@@ -137,15 +147,15 @@ Optional settings belong in the existing external application configuration:
     },
     "File": {
       "Enabled": true,
-      "MaxFileSizeBytes": 52428800,
-      "RetentionDays": 30,
-      "MaxArchiveFiles": 300
+      "RetentionDays": 30
     }
   }
 }
 ```
 
-The displayed file settings are the defaults. `Enabled` accepts a Boolean; file size is an integer from 1 KiB through 1 GiB, retention 1–3650 days, archive cap 1–10000 files. Unknown file settings and malformed values fail registration with the setting's name. General log levels must be named Microsoft levels, including `None`. The options callback runs after settings are read and validated; its resulting values are validated again. It can also change `FlushTimeout` from its five-second default to a value greater than zero and at most one minute.
+The displayed file settings are the defaults. `Enabled` accepts a Boolean. `RetentionDays` accepts 1–3650 days.
+
+Unknown file settings and malformed values fail registration with the setting's name. General log levels must be named Microsoft levels, including `None`. The options callback runs after settings are read and validated. Its resulting values are validated again. It can also change `FlushTimeout` from its five-second default to a value greater than zero and at most one minute.
 
 ## Early startup and lifetime
 
