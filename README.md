@@ -57,7 +57,7 @@ C:\ProgramData\clc-my-app\Logs\2026-12-23.log
 
 NLog appends to one file per local calendar day, including after a restart. The event date determines the filename. File size never triggers a rollover.
 
-When a write opens a daily log, cleanup checks closed files named `yyyy-MM-dd.log` in the application's `Logs` directory. It deletes files with a date more than `RetentionDays` days before today in local time. File creation and modification times have no effect.
+When a write opens a daily log, cleanup checks closed files named `yyyy-MM-dd.log` in the application's `Logs` directory. It deletes files with a date more than `RetentionDays` days before today in local time. File creation and modification times have no effect. Clc.Logging disables NLog's native archive-count cleanup on the conventional `file` target, even when a `ConfigureNLog` callback sets `FileTarget.MaxArchiveFiles`. This protects unrelated files in the same directory.
 
 By default, restarting preserves existing logs. Explicitly setting NLog's `DeleteOldFileOnStartup` on the `file` target resets the first output file. If that path is a daily log in the application's `Logs` directory, the reset also removes the other closed daily logs regardless of age. A custom output path outside this convention resets only that file.
 

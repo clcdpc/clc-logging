@@ -86,6 +86,103 @@ public sealed class RotationAndLifetimeTests
     }
 
     [TestMethod]
+    [DataRow(0, false)]
+    [DataRow(1, false)]
+    [DataRow(2, false)]
+    [DataRow(0, true)]
+    [DataRow(1, true)]
+    [DataRow(2, true)]
+    public void NativeArchiveLimitCannotDeleteUnrelatedFilesOrOverrideRetention(int limit, bool reset)
+    {
+        NLog.Targets.FileTarget? target = null;
+        using var fixture = new LoggingFixture(options => options.ConfigureNLog = configuration =>
+        {
+            target = configuration.FindTargetByName<NLog.Targets.FileTarget>("file")!;
+            target.MaxArchiveFiles = limit;
+            target.DeleteOldFileOnStartup = reset;
+            if (reset) { target.KeepFileOpen = false; }
+        });
+        var directory = Directory.CreateDirectory(fixture.Logging.DirectoryPath);
+        var today = DateTime.Today;
+        string Daily(int offset) => Path.Combine(directory.FullName, today.AddDays(offset).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".log");
+        var protectedNames = new[] { "notes.log", "2000-02-30.log", "report.001.log", "test-app-2000-01-01.log", "2000-01-01.001.log" };
+        void AssertProtectedFiles()
+        {
+            foreach (var name in protectedNames) { Assert.AreEqual(name, File.ReadAllText(Path.Combine(directory.FullName, name))); }
+        }
+
+        foreach (var name in protectedNames) { File.WriteAllText(Path.Combine(directory.FullName, name), name); }
+        File.WriteAllText(Daily(-3), "expired");
+        File.WriteAllText(Daily(-2), "cutoff");
+        File.WriteAllText(Daily(-1), "recent");
+        File.WriteAllText(Daily(0), "previous" + Environment.NewLine);
+
+        using (var host = fixture.Build(new() { ["Logging:File:RetentionDays"] = "2" }))
+        {
+            fixture.Logging.Logger.LogInformation("first");
+            AssertProtectedFiles();
+            Assert.IsFalse(File.Exists(Daily(-3)));
+            if (reset)
+            {
+                Assert.IsFalse(File.Exists(Daily(-2)));
+                Assert.IsFalse(File.Exists(Daily(-1)));
+                File.WriteAllText(Daily(-1), "recent");
+            }
+            else { Assert.AreEqual("cutoff", File.ReadAllText(Daily(-2))); }
+            Assert.IsNotNull(target);
+            Assert.AreEqual(-1, target.MaxArchiveFiles);
+            fixture.Logging.Logger.LogInformation("second");
+        }
+        fixture.Logging.Dispose();
+        Assert.AreEqual(limit, target.MaxArchiveFiles);
+        Assert.AreEqual(reset, target.DeleteOldFileOnStartup);
+        Assert.AreEqual("recent", File.ReadAllText(Daily(-1)));
+        AssertProtectedFiles();
+        var lines = File.ReadAllLines(Daily(0));
+        Assert.AreEqual(reset ? 2 : 3, lines.Length);
+        if (!reset) { Assert.AreEqual("previous", lines[0]); }
+        StringAssert.EndsWith(lines[^2], " - first");
+        StringAssert.EndsWith(lines[^1], " - second");
+    }
+
+    [TestMethod]
+    public void PendingStartupResetWaitsForWriterOwnershipAndRunsOnlyOnce()
+    {
+        using var capture = new ErrorCapture();
+        using var fixture = new LoggingFixture(options => options.ConfigureNLog = configuration =>
+        {
+            var file = configuration.FindTargetByName<NLog.Targets.FileTarget>("file")!;
+            file.MaxArchiveFiles = 1;
+            file.DeleteOldFileOnStartup = true;
+            file.KeepFileOpen = false;
+        });
+        var blocker = Directory.CreateDirectory(Path.Combine(fixture.Logging.DirectoryPath, ".clc-logging-writer.lock"));
+        var expired = Path.Combine(fixture.Logging.DirectoryPath, "2000-01-01.log");
+        var notes = Path.Combine(fixture.Logging.DirectoryPath, "notes.log");
+        File.WriteAllText(fixture.TodayFile, "previous");
+        File.WriteAllText(expired, "expired");
+        File.WriteAllText(notes, "untouched");
+        using (var host = fixture.Build())
+        {
+            fixture.Logging.Logger.LogInformation("blocked");
+            Assert.AreEqual("previous", File.ReadAllText(fixture.TodayFile));
+            Assert.AreEqual("expired", File.ReadAllText(expired));
+            Assert.AreEqual("untouched", File.ReadAllText(notes));
+            blocker.Delete();
+            fixture.Logging.Logger.LogInformation("recovered");
+            fixture.Logging.Logger.LogInformation("next");
+        }
+        fixture.Logging.Dispose();
+        StringAssert.EndsWith(capture.Lines().Single(), " - blocked");
+        Assert.IsFalse(File.Exists(expired));
+        Assert.AreEqual("untouched", File.ReadAllText(notes));
+        var lines = File.ReadAllLines(fixture.TodayFile);
+        Assert.AreEqual(2, lines.Length);
+        StringAssert.EndsWith(lines[0], " - recovered");
+        StringAssert.EndsWith(lines[1], " - next");
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public void StartupDeletionOnlyResetsOwnedLogs(bool wrapFileName)

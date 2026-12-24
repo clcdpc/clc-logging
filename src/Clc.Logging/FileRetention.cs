@@ -17,29 +17,29 @@ internal sealed class FileRetention(string directory) : FileLifecycleHooks
     private bool _closing;
     private int _activeWrites;
     private int _retentionDays;
-    private (FileTarget Target, int OriginalLimit)? _startupReset;
+    private int _originalArchiveLimit;
+    private FileTarget? _startupReset;
     private bool _deleteOnStartup;
 
     public override void OnTargetInitialize(FileTarget target)
     {
         _closing = false;
         _retentionDays = target.MaxArchiveDays;
-        target.MaxArchiveDays = 0;
+        _originalArchiveLimit = target.MaxArchiveFiles;
         _deleteOnStartup = target.DeleteOldFileOnStartup;
-        if (_deleteOnStartup)
-        {
-            // Use NLog's exact-path reset for the first open instead of its startup wildcard.
-            _startupReset = (target, target.MaxArchiveFiles);
-            target.DeleteOldFileOnStartup = false;
-            target.MaxArchiveFiles = 0;
-        }
+        _startupReset = _deleteOnStartup ? target : null;
+        // Keep native wildcard cleanup disabled. Zero resets just the first output path.
+        target.DeleteOldFileOnStartup = false;
+        target.MaxArchiveDays = 0;
+        target.MaxArchiveFiles = _deleteOnStartup ? 0 : -1;
     }
 
     public override void OnTargetClose(FileTarget target)
     {
         target.MaxArchiveDays = _retentionDays;
-        FinishStartupReset();
+        target.MaxArchiveFiles = _originalArchiveLimit;
         target.DeleteOldFileOnStartup = _deleteOnStartup;
+        _startupReset = null;
         lock (_leaseLock)
         {
             _closing = true;
@@ -49,21 +49,18 @@ internal sealed class FileRetention(string directory) : FileLifecycleHooks
 
     public override Stream OnFileOpened(string filePath, Stream underlyingStream)
     {
-        var reset = FinishStartupReset();
+        var reset = _startupReset is not null;
+        if (_startupReset is { } target)
+        {
+            target.MaxArchiveFiles = -1;
+            _startupReset = null;
+        }
         var firstOpen = _openFiles.Add(filePath);
         if (firstOpen && Path.GetDirectoryName(filePath) == directory && IsOwned(Path.GetFileName(filePath), out _))
         {
             CleanArchives(reset);
         }
         return underlyingStream;
-    }
-
-    private bool FinishStartupReset()
-    {
-        if (_startupReset is not { } reset) { return false; }
-        reset.Target.MaxArchiveFiles = reset.OriginalLimit;
-        _startupReset = null;
-        return true;
     }
 
     public override void OnFileClosed(string filePath)
