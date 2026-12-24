@@ -23,8 +23,8 @@ $originalCulture = [cultureinfo]::CurrentCulture
 try {
     $beforeMidnight = [datetime]::new(2026, 12, 1, 23, 59, 59)
     $afterMidnight = $beforeMidnight.AddSeconds(2)
-    $firstFile = 'Worker-data-2026-12-01.log'
-    $secondFile = 'Worker-data-2026-12-02.log'
+    $firstFile = '2026-12-01.log'
+    $secondFile = '2026-12-02.log'
     $events = @(
         '2026-12-01 23:59:59.100 -05:00 [INFO] Microsoft.Hosting.Lifetime - Application started'
         '2026-12-01 23:59:59.200 -05:00 [INFO] Worker - Worker processed 3'
@@ -45,7 +45,7 @@ try {
     }
     Test-WorkerLogs midnight-with-one-file $beforeMidnight $afterMidnight @{ $firstFile = $events }
 
-    foreach ($unexpected in @('Worker-data-2026-12-03.log', 'Other-data-2026-12-01.log', 'Worker-data-2026-12-1.log', 'Worker-data-2026-12-01_1.log')) {
+    foreach ($unexpected in @('2026-12-03.log', 'Worker-data-2026-12-01.log', '2026-12-1.log', '2026-12-01.001.log')) {
         Test-WorkerLogs $unexpected $beforeMidnight $afterMidnight @{ $firstFile = $events; $unexpected = 'unexpected' } `
             "Unexpected conventional log filename: $unexpected"
     }

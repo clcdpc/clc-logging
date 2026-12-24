@@ -7,7 +7,7 @@ function Read-PackageLogLines($DataDirectory, [datetime]$StartDate, [datetime]$E
     if ($logs.Count -eq 0) { throw "Missing conventional logs for $application." }
 
     $expected = for ($date = $StartDate.Date; $date -le $EndDate.Date; $date = $date.AddDays(1)) {
-        "$application-$($date.ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture)).log"
+        "$($date.ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture)).log"
     }
     foreach ($log in $logs) {
         if ($log.Name -cnotin $expected) { throw "Unexpected conventional log filename: $($log.Name)" }

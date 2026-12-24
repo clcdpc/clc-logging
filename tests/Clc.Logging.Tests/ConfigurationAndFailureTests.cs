@@ -11,15 +11,12 @@ public sealed class ConfigurationAndFailureTests
     [TestMethod]
     [DataRow("Logging:File:Enabled", "perhaps")]
     [DataRow("Logging:File:Enabled", null)]
-    [DataRow("Logging:File:MaxFileSizeBytes", "50MiB")]
-    [DataRow("Logging:File:MaxFileSizeBytes", "1023")]
-    [DataRow("Logging:File:MaxFileSizeBytes", "1073741825")]
+    [DataRow("Logging:File:MaxFileSizeBytes", "52428800")]
     [DataRow("Logging:File:RetentionDays", "0")]
     [DataRow("Logging:File:RetentionDays", "3651")]
     [DataRow("Logging:File:RetentionDays", "1.5")]
     [DataRow("Logging:File:RetentionDays", "99999999999999999999")]
-    [DataRow("Logging:File:MaxArchiveFiles", "0")]
-    [DataRow("Logging:File:MaxArchiveFiles", "10001")]
+    [DataRow("Logging:File:MaxArchiveFiles", "300")]
     [DataRow("Logging:File:Rotation", "Daily")]
     [DataRow("Logging:File", "true")]
     [DataRow("Logging:File:Enabled:Nested", "true")]
@@ -43,9 +40,7 @@ public sealed class ConfigurationAndFailureTests
         using var host = fixture.Build(new()
         {
             ["Logging:File:Enabled"] = "TRUE",
-            ["Logging:File:MaxFileSizeBytes"] = "2048",
             ["Logging:File:RetentionDays"] = "1",
-            ["Logging:File:MaxArchiveFiles"] = "3",
             ["Logging:LogLevel:Default"] = "error",
             ["Logging:LogLevel:App"] = "Warning"
         });
@@ -60,9 +55,7 @@ public sealed class ConfigurationAndFailureTests
     {
         Action<ClcLoggingOptions>[] invalid =
         [
-            options => options.File.MaxFileSizeBytes = -1,
             options => options.File.RetentionDays = 0,
-            options => options.File.MaxArchiveFiles = 0,
             options => options.FlushTimeout = TimeSpan.Zero,
             options => options.FlushTimeout = TimeSpan.FromMinutes(2),
             options => options.LogLevels["App"] = (LogLevel)100

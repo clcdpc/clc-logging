@@ -7,7 +7,7 @@ namespace Clc.Logging.Tests;
 public sealed class CrossProcessOwnershipTests
 {
     [TestMethod]
-    public void OverlapSurvivesRolloverAndHandsOffAfterNormalExit()
+    public void OverlapPreservesTheDailyFileAndHandsOffAfterNormalExit()
     {
         using var fixture = new LoggingFixture();
         var directory = Path.GetDirectoryName(fixture.Logging.DirectoryPath)!;
@@ -17,24 +17,22 @@ public sealed class CrossProcessOwnershipTests
         var stderrEvents = new List<string>();
 
         first.Write("evt-first");
-        var canaries = Enumerable.Range(1, 21).Select(i =>
-            Path.Combine(fixture.Logging.DirectoryPath, $"test-app-2000-01-01.{i:000}.log")).ToArray();
-        foreach (var path in canaries) { File.WriteAllText(path, "canary"); }
+        var expired = Path.Combine(fixture.Logging.DirectoryPath, "2000-01-01.log");
+        File.WriteAllText(expired, "canary");
         var before = Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log").ToDictionary(path => path, ReadBytes);
         second.Write("evt-overlap-1");
         stderrEvents.Add("evt-overlap-1");
         CollectionAssert.AreEquivalent(before.Keys.ToArray(), Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log"));
         foreach (var (path, bytes) in before) { CollectionAssert.AreEqual(bytes, ReadBytes(path), path); }
-        foreach (var path in canaries) { File.Delete(path); }
 
         for (var i = 0; i < 4; i++)
         {
-            var message = $"evt-roll-{i}-" + new string('x', 700);
+            var message = $"evt-large-{i}-" + new string('x', 700);
             first.Write(message);
             fileEvents.Add(message);
         }
         fileEvents.Insert(0, "evt-first");
-        Assert.IsTrue(Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log").Length > 1);
+        Assert.IsTrue(File.Exists(expired));
 
         before = Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log").ToDictionary(path => path, ReadBytes);
         second.Write("evt-overlap-2");
@@ -47,6 +45,8 @@ public sealed class CrossProcessOwnershipTests
         second.Write("evt-second");
         fileEvents.Add("evt-second");
         var stderr = second.Exit();
+        Assert.IsFalse(File.Exists(expired));
+        Assert.AreEqual(fixture.TodayFile, Directory.GetFiles(fixture.Logging.DirectoryPath, "*.log").Single());
         AssertEvents(stderrEvents, stderr);
         AssertEvents(fileEvents, fixture.Messages());
         AssertEvents(fileEvents.Concat(stderrEvents), fixture.Messages().Concat(Messages(stderr)));
