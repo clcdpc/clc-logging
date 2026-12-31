@@ -7,6 +7,55 @@ namespace Clc.Logging.Tests;
 public sealed class CrossProcessOwnershipTests
 {
     [TestMethod]
+    public void WebAndWorkerRollIndependentlyAndHandOffOnlyTheirOwnDestination()
+    {
+        using var fixture = new LoggingFixture(applicationName: Path.Combine("clc", "overdrive-weeder"));
+        var logs = fixture.Logging.DirectoryPath;
+        var root = Path.GetDirectoryName(logs)!;
+        var workerLogs = Directory.CreateDirectory(Path.Combine(logs, "Worker")).FullName;
+        var expiredWeb = Path.Combine(logs, "2000-01-01.log");
+        var expiredWorker = Path.Combine(workerLogs, "2000-01-01.log");
+        var history = Path.Combine(logs, "overdrive-service-2000-01-01.log");
+        File.WriteAllText(expiredWeb, "web");
+        File.WriteAllText(expiredWorker, "worker");
+        File.WriteAllText(history, "history");
+
+        using var web = new Child(root);
+        using var worker = new Child(root, "Worker");
+        using var nextWeb = new Child(root);
+        using var nextWorker = new Child(root, "Worker");
+        web.Write("evt-web", "2099-06-01");
+        Assert.IsFalse(File.Exists(expiredWeb));
+        Assert.AreEqual("worker", File.ReadAllText(expiredWorker));
+        File.WriteAllText(expiredWeb, "web again");
+        worker.Write("evt-worker", "2099-06-01");
+        Assert.IsFalse(File.Exists(expiredWorker));
+        Assert.AreEqual("web again", File.ReadAllText(expiredWeb));
+        foreach (var directory in new[] { logs, workerLogs })
+        {
+            Assert.IsTrue(File.Exists(Path.Combine(directory, ".clc-logging-writer.lock")));
+        }
+
+        Parallel.Invoke(() => web.Write("evt-web-roll", "2099-06-02"), () => worker.Write("evt-worker-roll", "2099-06-02"));
+        nextWeb.Write("evt-web-blocked", "2099-06-02");
+        nextWorker.Write("evt-worker-blocked", "2099-06-02");
+        Assert.AreEqual("", web.Exit());
+        nextWeb.Write("evt-web-new", "2099-06-02");
+        nextWorker.Write("evt-worker-still-blocked", "2099-06-02");
+        worker.Write("evt-worker-still-owner", "2099-06-02");
+        worker.Kill();
+        nextWorker.Write("evt-worker-new", "2099-06-02");
+        AssertEvents(["evt-web-blocked"], nextWeb.Exit());
+        AssertEvents(["evt-worker-blocked", "evt-worker-still-blocked"], nextWorker.Exit());
+        Assert.AreEqual("history", File.ReadAllText(history));
+        AssertEvents(["evt-web"], File.ReadAllText(Path.Combine(logs, "2099-06-01.log")));
+        AssertEvents(["evt-worker"], File.ReadAllText(Path.Combine(workerLogs, "2099-06-01.log")));
+        AssertEvents(["evt-web-roll", "evt-web-new"], File.ReadAllText(Path.Combine(logs, "2099-06-02.log")));
+        AssertEvents(["evt-worker-roll", "evt-worker-still-owner", "evt-worker-new"],
+            File.ReadAllText(Path.Combine(workerLogs, "2099-06-02.log")));
+    }
+
+    [TestMethod]
     public void OverlapPreservesTheDailyFileAndHandsOffAfterNormalExit()
     {
         using var fixture = new LoggingFixture();
@@ -95,7 +144,7 @@ public sealed class CrossProcessOwnershipTests
         private readonly Process _process;
         private readonly Task<string> _stderr;
 
-        public Child(string applicationDirectory)
+        public Child(string applicationDirectory, string? subdirectory = null)
         {
             var configuration = new DirectoryInfo(AppContext.BaseDirectory).Parent!.Name;
             var helper = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
@@ -109,6 +158,7 @@ public sealed class CrossProcessOwnershipTests
             };
             start.ArgumentList.Add(helper);
             start.ArgumentList.Add(applicationDirectory);
+            if (subdirectory is not null) { start.ArgumentList.Add(subdirectory); }
             _process = Process.Start(start)!;
             _stderr = _process.StandardError.ReadToEndAsync();
             try { Assert.AreEqual("READY", ReadLine()); }
@@ -120,9 +170,9 @@ public sealed class CrossProcessOwnershipTests
             }
         }
 
-        public void Write(string message)
+        public void Write(string message, string? date = null)
         {
-            _process.StandardInput.WriteLine("WRITE " + message);
+            _process.StandardInput.WriteLine(date is null ? $"WRITE {message}" : $"DATED {date} {message}");
             Assert.AreEqual("DONE", ReadLine());
         }
 

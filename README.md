@@ -2,6 +2,10 @@
 
 A lightweight .NET 10 setup library around NLog and Microsoft `ILogger<T>`. It removes repetitive path, file rotation, fallback and host integration code while leaving applications in control of layouts, targets, routing, providers and logging policy. There is no new logger interface, event model or configuration format. Release package versions come from Git tags; local builds default to `0.0.0-local`.
 
+## Upgrading from v0.3.0-beta.1
+
+Existing registrations keep their directories and daily filenames. For processes sharing a root, see [Separate web and worker output](#separate-web-and-worker-output). Replace any links or junctions in managed log paths with real directories and files before upgrading. A redirected file in a direct child of `Logs` now also requires that child's writer lock.
+
 ## Upgrading to v0.3.0-beta.1
 
 1. Remove `MaxFileSizeBytes` and `MaxArchiveFiles` from `Logging:File`, including configuration overrides, and remove references to both properties from options callbacks. Rebuild consumers. Either key left in configuration causes registration to fail. The remaining settings are `Enabled` and `RetentionDays`.
@@ -38,6 +42,34 @@ builder.AddClcLogging("clc-my-app");
 builder.AddClcLogging(paths);
 ```
 
+### Application roots and migration
+
+Clc.Configuration selects the effective `ApplicationDataDirectory`, including any deployment override supported by the installed version. Clc.Logging appends `Logs` and optionally one directory name. It preserves the entire resolved root, including a literal `clc-` prefix. The same rule applies to `ClcLogging.Create(builder.GetClcApplicationPaths())` for caller ownership. An explicit name asks Configuration to resolve that name separately, so use the builder's paths when deployment selection matters.
+
+| Effective application root on Windows | Daily file on 23 December 2026 |
+| --- | --- |
+| `C:\ProgramData\clc-my-app` (legacy) | `C:\ProgramData\clc-my-app\Logs\2026-12-23.log` |
+| `C:\ProgramData\clc\clc-api` | `C:\ProgramData\clc\clc-api\Logs\2026-12-23.log` |
+| `C:\ProgramData\clc\sms-renewal-preview` | `C:\ProgramData\clc\sms-renewal-preview\Logs\2026-12-23.log` |
+
+The nested examples show resolved inputs. The referenced Clc.Configuration 0.1.0-beta.5 resolves ordinary names directly under common application data. Once Configuration releases shared-parent support, select the canonical ID there. Keep the logging call unchanged. No logging dependency update is needed if the resolved paths contract stays the same. Provision the selected root and update collectors at cutover. Preserve old underscore-based roots and historical files separately. Logging never moves or imports them.
+
+### Separate web and worker output
+
+Initialize Clc.Configuration once in each process using the same application identity and operational file. For example, OverDrive Weeder can keep its web registration and change just the service registration.
+
+```csharp
+// IIS web process
+builder.AddClcLogging(); // Logs/yyyy-MM-dd.log
+
+// In the separate Generic Host worker process
+builder.AddClcLogging(options => options.File.Subdirectory = "Worker"); // Logs/Worker/yyyy-MM-dd.log
+```
+
+Remove the service's old `overdrive-service-` filename callback. A prefix alone still contends with the web writer. A caller-owned worker can use `ClcLogging.Create(paths, o => o.File.Subdirectory = "Worker")` and register that instance once. `DirectoryPath` reports the selected output directory. `ApplicationName` remains the application directory name.
+
+`File.Subdirectory` is a code-only option so both processes can share settings. Null keeps ordinary output. Use 1–255 ASCII letters, digits, hyphens or underscores beginning with a letter or digit. Device names such as `CON`, `NUL`, `COM1` and `LPT1` are reserved. Empty names, paths, escapes, dots and whitespace fail validation before native configuration. Use distinct names even on case-insensitive filesystems.
+
 ## Plaintext and files
 
 The default uses NLog's built-in `SimpleLayout`:
@@ -57,13 +89,19 @@ C:\ProgramData\clc-my-app\Logs\2026-12-23.log
 
 NLog appends to one file per local calendar day, including after a restart. The event date determines the filename. File size never triggers a rollover.
 
-When a write opens a daily log, cleanup checks closed files named `yyyy-MM-dd.log` in the application's `Logs` directory. It deletes files with a date more than `RetentionDays` days before today in local time. File creation and modification times have no effect. Clc.Logging disables NLog's native archive-count cleanup on the conventional `file` target, even when a `ConfigureNLog` callback sets `FileTarget.MaxArchiveFiles`. This protects unrelated files in the same directory.
+When a write opens a daily log, cleanup checks closed files named `yyyy-MM-dd.log` directly in the selected output directory. It deletes files with a date more than `RetentionDays` days before today in local time. File creation and modification times have no effect. Cleanup skips links, prefixed files and subdirectories. Keep other applications' daily files outside this directory. Clc.Logging disables NLog's native archive-count cleanup on the conventional `file` target, even when a `ConfigureNLog` callback sets `FileTarget.MaxArchiveFiles`.
 
-By default, restarting preserves existing logs. Explicitly setting NLog's `DeleteOldFileOnStartup` on the `file` target resets the first output file. If that path is a daily log in the application's `Logs` directory, the reset also removes the other closed daily logs regardless of age. A custom output path outside this convention resets only that file.
+By default, restarting preserves existing logs. Explicitly setting NLog's `DeleteOldFileOnStartup` on the `file` target resets the first output file. If that path is a daily log in the selected output directory, the reset also removes the other closed daily logs there regardless of age. A custom output path outside this convention resets only that file.
 
 `ClcLogging.CreateForDirectory(absoluteApplicationDataDirectory)` appends `Logs` to an already resolved directory. The last application-directory segment supplies the application identity. Directory names are literal, including `${...}`.
 
-The package creates `Logs` using existing process permissions. It does not elevate, change ACLs or provision IIS/service identities. One Clc.Logging instance at a time owns conventional file output for an application directory. A persistent `.clc-logging-writer.lock` file holds an OS lock (Windows byte-range lock or Unix `flock`) from the first file write until the file target closes, including daily rollover. Leave that file in place; its existence alone does not indicate ownership. During deployment overlap or file-access failure, NLog's `FallbackGroupTarget` sends each affected event to stderr and retries ownership on the next write. After handoff, new events go to the file; stderr events are not replayed. The same fallback applies if NLog would rewrite the directory name, such as a Unix path containing a pipe. Disabled file output goes directly to stderr. File and stderr share the effective layout. Retain stderr to keep overlap events. These locking guarantees are verified on local Windows and Linux filesystems; network-mounted directories and independent custom file targets have not been verified.
+### Writer ownership and deployment
+
+One Clc.Logging instance at a time owns each conventional output directory. Its persistent `.clc-logging-writer.lock` holds an OS lock (Windows byte-range lock or Unix `flock`) from the first successful acquisition through daily rollover until the file target closes or the process exits. Leave the lock file in place. Its existence alone says nothing about ownership. A web recycle can overlap a worker writing normally to `Logs/Worker`.
+
+During same-directory overlap or file-access failure, NLog's `FallbackGroupTarget` sends each affected event to stderr and retries on the next write. After handoff, new events go to the file. Stderr events are never replayed. The same fallback applies if NLog would rewrite a directory name, such as a Unix path containing a pipe. Disabled file output goes directly to stderr. File and stderr share the effective layout. Retain stderr to keep overlap events.
+
+Deployment provisions the trusted application root, identities and permissions. Grant traversal and directory creation as needed, listing, lock file read/write, daily file creation and append, and deletion for retention within each writer's directory. The package uses existing permissions and never changes ACLs or ownership. Use local Windows or Linux filesystems. Keep `Logs`, the selected child, lock and output files free of links and reparse points. Managed writes check these paths before use and fall back on detected links. Protect the tree from replacement during operation. Path checks cannot prevent concurrent filesystem tampering. Network filesystems are unverified.
 
 ## Native customization
 
@@ -106,6 +144,31 @@ builder.AddClcLogging(options =>
 ```
 
 Conventional named targets are `file`, `stderr` and, when files are enabled, `file-with-stderr-fallback`. The default rule accepts Trace through Fatal, with normal `ILogger` filtering applied first. Native rules may further restrict or reroute those events. Direct rules targeting the conventional `file` are routed through `file-with-stderr-fallback` after `ConfigureNLog` returns, preserving the writer lease and stderr fallback. Removing a target's name alone does not remove references from native wrapper/rule collections; update those references too. To use only custom targets, clear conventional rules and add your own. `File.Enabled = false` does not prevent custom targets from working. Changes stay in this instance's `LogFactory`; the package never sets process-global `LogManager.Configuration`.
+
+### Category routing and request logs
+
+For a dedicated CLC API request file, use the managed destination for the request middleware and a separate console target for application events. Keep the middleware's sanitized route template and reviewed fields. Avoid raw URLs, query strings, tokens and bodies.
+
+```csharp
+builder.Logging.ClearProviders();
+builder.Logging.AddFilter("Microsoft", LogLevel.Warning);
+builder.Logging.AddFilter("Microsoft.Hosting.Lifetime", LogLevel.Information);
+builder.Logging.AddFilter("System", LogLevel.Warning);
+builder.AddClcLogging(options =>
+{
+    options.File.Subdirectory = "Requests";
+    options.ConfigureNLog = config =>
+    {
+        config.LoggingRules.Single().LoggerNamePattern = "Clc.Api.RequestLoggingMiddleware";
+        config.AddRule(NLog.LogLevel.Info, NLog.LogLevel.Fatal,
+            new NLog.Targets.ConsoleTarget("application") { Layout = "${level} ${logger} ${message}" });
+    };
+});
+```
+
+This deliberately sends request events to both destinations. Review provider-specific and more-specific Microsoft filters as well. For SMS Renewal, use the root destination, set `options.LogLevels["Clc"] = LogLevel.Debug` and restrict the conventional rule to `"Clc.*"`. Keep any intended console routing separate. Replace global NLog startup and `UseNLog()` with one registration. SMS Renewal's hostless configuration reader adds a snapshot without registering paths. Migrate to builder initialization after checking configuration precedence, or pass the exact resolved paths explicitly.
+
+For additional files in one host, add application-owned targets through `ConfigureNLog` and use disjoint paths under the resolved root. Each independent target needs its own concurrency, cleanup, fallback and sanitization policy, including during IIS overlap. Use the managed target for output requiring this package's guarantees. Changing its `FileName` retains the selected writer lock and cleanup boundary. With a named destination, paths outside it fall back to stderr. A legacy root callback targeting a file in a direct child also takes that child's lock before reset or write, without cleaning the child. Prefer `File.Subdirectory` to avoid taking both locks.
 
 ## Providers and filters
 
@@ -180,14 +243,17 @@ try
     await host.RunAsync();
     return 0;
 }
-catch (Exception error)
+catch (Exception)
 {
-    if (logging is null) { ClcLogging.WriteStartupFailure(error); }
-    else { logging.LogFatal(error); }
+    var diagnostic = new Exception("Application stopped. Check configuration and directory access.");
+    if (logging is null) { ClcLogging.WriteStartupFailure(diagnostic); }
+    else { logging.LogFatal(diagnostic); }
     return 1;
 }
 finally { logging?.Dispose(); }
 ```
+
+The name-based example assumes a fixed legacy root. When deployment selection can change the root, initialize Configuration first inside the same `try`, then call `ClcLogging.Create(builder.GetClcApplicationPaths())`. The catch still reports a safe diagnostic before any instance exists, even if `application.json` cannot load.
 
 Caller-owned `Create`, `Create(paths)` and `CreateForDirectory` apply the options callback immediately to bootstrap defaults, then reapply it to fresh configuration-derived options during registration. This callback can execute twice and must not rely on one-time side effects. Assign an application-owned layout in that callback to preserve it in both phases, for example `ClcLogging.Create("clc-my-app", options => options.Layout = applicationSafeLayout)`.
 

@@ -160,12 +160,17 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "$kind package consumer failed." }
         Assert-PlaintextPackageLogs $kind $dataDirectory $startDate $endDate
         if ($kind -eq 'Worker') {
-            $customDirectory = Join-Path $run 'Worker-custom-data'
+            $customDirectory = Join-Path $run 'clc' 'overdrive-weeder'
             $startDate = [datetime]::Today
             & $baseHost $assembly $customDirectory --custom-layout
             $endDate = [datetime]::Today
             if ($LASTEXITCODE -ne 0) { throw 'Custom-layout Worker package consumer failed.' }
-            $customLines = @(Read-PackageLogLines $customDirectory $startDate $endDate)
+            $logs = Join-Path $customDirectory 'Logs'
+            if (@(Get-ChildItem -LiteralPath $logs -File -Force).Count -ne 0 -or
+                !(Test-Path -LiteralPath (Join-Path $logs 'Worker' '.clc-logging-writer.lock') -PathType Leaf)) {
+                throw 'Named Worker output or writer lock was misplaced.'
+            }
+            $customLines = @(Read-PackageLogLines $customDirectory $startDate $endDate -Subdirectory Worker)
             if ('Info | Worker | Worker processed 3 | 10 | worker-smoke' -cnotin $customLines) {
                 throw 'Package-backed native layout did not preserve formatting, structured properties and scopes.'
             }

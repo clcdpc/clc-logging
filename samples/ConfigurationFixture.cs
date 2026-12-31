@@ -25,7 +25,8 @@ internal static class ConfigurationFixture
         return paths;
     }
 
-    internal static void Initialize(IHostApplicationBuilder builder, ClcApplicationPaths paths, string json = "{}", bool bootstrap = false)
+    internal static void Initialize(IHostApplicationBuilder builder, ClcApplicationPaths paths, string json = "{}", bool bootstrap = false,
+        string? applicationDirectoryName = null)
     {
         Directory.CreateDirectory(paths.ConfigurationDirectory);
         using (var file = new FileStream(paths.ConfigurationFilePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -33,7 +34,7 @@ internal static class ConfigurationFixture
         {
             writer.Write(json);
         }
-        var name = Path.GetFileName(paths.ApplicationDataDirectory);
+        var name = applicationDirectoryName ?? Path.GetFileName(paths.ApplicationDataDirectory);
         if (bootstrap)
         {
             typeof(ClcConfigurationBuilderExtensions).GetMethod("AddClcConfigurationWithBootstrap", BindingFlags.Static | BindingFlags.NonPublic)!
