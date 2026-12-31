@@ -77,6 +77,14 @@ public sealed class ClcLoggingOptions
 
     private void Validate()
     {
+        if (File.Subdirectory is { } name &&
+            (name.Length is 0 or > 255 || !char.IsAsciiLetterOrDigit(name[0]) ||
+             name.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '-' and not '_') ||
+             name.ToUpperInvariant() is "CON" or "PRN" or "AUX" or "NUL"
+                 or ['C', 'O', 'M', >= '0' and <= '9'] or ['L', 'P', 'T', >= '0' and <= '9']))
+        {
+            throw Invalid("File.Subdirectory", "must be a non-reserved name of 1–255 ASCII letters, digits, hyphens or underscores starting with a letter or digit");
+        }
         if (File.RetentionDays is < 1 or > 3650) { throw Invalid("Logging:File:RetentionDays", "must be between 1 and 3650"); }
         if (FlushTimeout <= TimeSpan.Zero || FlushTimeout > TimeSpan.FromMinutes(1)) { throw Invalid(nameof(FlushTimeout), "must be greater than zero and at most one minute"); }
         foreach (var (category, level) in LogLevels)
@@ -151,6 +159,8 @@ public sealed class ClcLoggingOptions
 public sealed class ClcFileLoggingOptions
 {
     public bool Enabled { get; set; } = true;
+    /// <summary>Optional single directory name under Logs for this writer. Null uses Logs directly.</summary>
+    public string? Subdirectory { get; set; }
     /// <summary>Keep today and this many previous local calendar days, based on the log filename.</summary>
     public int RetentionDays { get; set; } = 30;
 }

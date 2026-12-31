@@ -21,6 +21,7 @@ public sealed class ClcLogging : IDisposable
     private static readonly Filter Deny = static (_, _, _) => false;
     private readonly LogFactory _factory = new() { AutoShutdown = false };
     private readonly Action<ClcLoggingOptions>? _configure;
+    private readonly string _logsDirectory;
     private readonly ConditionalWeakTable<Exception, object> _reportedExceptions = new();
     private readonly object _lifetime = new();
     private readonly LocalFilterOptions _filters = new();
@@ -35,7 +36,8 @@ public sealed class ClcLogging : IDisposable
     private int _registered;
 
     public string ApplicationName { get; }
-    public string DirectoryPath { get; }
+    /// <summary>The conventional output directory selected by the current options.</summary>
+    public string DirectoryPath { get; private set; }
     /// <summary>Logs to this instance's NLog output. Existing references follow registration and host filter reloads.</summary>
     /// <remarks>Caller-owned logging retains the host's static policy and applicable predicate decisions after host disposal.</remarks>
     public ILogger Logger => _startup.CreateLogger(StartupCategory);
@@ -44,7 +46,8 @@ public sealed class ClcLogging : IDisposable
     {
         ApplicationName = Path.GetFileName(Path.TrimEndingDirectorySeparator(applicationDataDirectory));
         if (string.IsNullOrWhiteSpace(ApplicationName)) { throw new ArgumentException("An application data directory with a name is required.", nameof(applicationDataDirectory)); }
-        DirectoryPath = Path.Combine(applicationDataDirectory, "Logs");
+        _logsDirectory = Path.Combine(applicationDataDirectory, "Logs");
+        DirectoryPath = _logsDirectory;
         _configure = configure;
         _startup = new LoggerFactory([], _filters);
         var startupProvider = CreateProvider();
@@ -54,6 +57,7 @@ public sealed class ClcLogging : IDisposable
             if (callerOwned)
             {
                 var options = ClcLoggingOptions.Read(null, configure);
+                DirectoryPath = OutputDirectory(options);
                 var filters = new LoggerFilterOptions { MinLevel = LogLevel.Information };
                 options.ApplyOverrides(filters);
                 ClcLoggingOptions.ApplyDefaults(filters);
@@ -132,14 +136,17 @@ public sealed class ClcLogging : IDisposable
         {
             throw new InvalidOperationException("This ClcLogging instance is already registered with a host.");
         }
+        var previousDirectory = DirectoryPath;
         try
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             var options = ClcLoggingOptions.Read(configuration, _configure);
+            DirectoryPath = OutputDirectory(options);
             register(options, PrepareTargets(options));
         }
         catch
         {
+            DirectoryPath = previousDirectory;
             Volatile.Write(ref _registered, 0);
             throw;
         }
@@ -375,6 +382,9 @@ public sealed class ClcLogging : IDisposable
         LoggingConfigurationSectionName = ""
     };
 
+    private string OutputDirectory(ClcLoggingOptions options) =>
+        options.File.Subdirectory is { } name ? Path.Combine(_logsDirectory, name) : _logsDirectory;
+
     private LoggingConfiguration PrepareTargets(ClcLoggingOptions options, bool bootstrap = false)
     {
         var configuration = new LoggingConfiguration(_factory);
@@ -391,9 +401,10 @@ public sealed class ClcLogging : IDisposable
         configuration.AddTarget(stderr);
         Target target = stderr;
         FileTarget? file = null;
+        FileRetention? retention = null;
         if (!bootstrap && options.File.Enabled)
         {
-            var retention = new FileRetention(DirectoryPath);
+            retention = new FileRetention(_logsDirectory, DirectoryPath);
             file = new FileTarget(retention)
             {
                 Name = "file",
@@ -420,6 +431,7 @@ public sealed class ClcLogging : IDisposable
         if (!bootstrap) { options.ConfigureNLog?.Invoke(configuration); }
         if (file is not null)
         {
+            file.FileName = retention!.GuardFileName(file.FileName);
             foreach (var rule in configuration.LoggingRules)
             {
                 for (var i = 0; i < rule.Targets.Count; i++)
@@ -433,8 +445,6 @@ public sealed class ClcLogging : IDisposable
 
     private Layout ConventionalFileName()
     {
-        // NLog rewrites these characters even in literal Unix directory names. An empty rendered path invokes stderr fallback.
-        if (DirectoryPath.AsSpan().ContainsAny("\0\a\b\f\n\r\t\v\"|<>")) { return Layout.FromMethod(_ => string.Empty); }
         return new CompoundLayout
         {
             Layouts = { Layout.FromLiteral(DirectoryPath + Path.DirectorySeparatorChar), new SimpleLayout("${shortdate}.log") }
