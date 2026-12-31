@@ -145,10 +145,9 @@ internal sealed class FileRetention(string logsDirectory, string directory) : Fi
         RejectLink(logsDirectory);
         if (destination != logsDirectory) { RejectLink(destination); }
         RejectLink(fullPath);
-        // Legacy FileName overrides may address a worker's daily file. Protect it without
-        // extending the root writer's cleanup to the child directory.
-        if (directory == logsDirectory && logsDirectory.Equals(Path.GetDirectoryName(destination), PathComparison) &&
-            IsOwned(file, out _, PathComparison))
+        // A legacy FileName override can address a named writer's directory. Its lock
+        // covers every filename, but the root writer must never clean the child.
+        if (directory == logsDirectory && logsDirectory.Equals(Path.GetDirectoryName(destination), PathComparison))
         {
             lock (_leaseLock)
             {
@@ -195,10 +194,10 @@ internal sealed class FileRetention(string logsDirectory, string directory) : Fi
         }
     }
 
-    private static bool IsOwned(string name, out DateOnly date, StringComparison comparison = StringComparison.Ordinal)
+    private static bool IsOwned(string name, out DateOnly date)
     {
         date = default;
-        return name.Length == 14 && name.EndsWith(".log", comparison) &&
+        return name.Length == 14 && name.EndsWith(".log", StringComparison.Ordinal) &&
             DateOnly.TryParseExact(name.AsSpan(0, 10), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
     }
 }

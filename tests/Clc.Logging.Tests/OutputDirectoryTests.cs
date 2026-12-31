@@ -234,10 +234,26 @@ public sealed class OutputDirectoryTests
     }
 
     [TestMethod]
-    public void NamedWriterCannotResetRootAndLegacyOverrideCannotBypassNamedLease()
+    [DataRow(null)]
+    [DataRow("service.log")]
+    public void NamedWriterCannotResetRootAndLegacyOverrideCannotBypassNamedLease(string? customName)
     {
         using var capture = new ErrorCapture();
-        using var fixture = new LoggingFixture(options => options.File.Subdirectory = "Worker");
+        string? workerFile = null;
+        using var fixture = new LoggingFixture(options =>
+        {
+            options.File.Subdirectory = "Worker";
+            if (customName is not null)
+            {
+                options.ConfigureNLog = configuration =>
+                {
+                    var file = configuration.FindTargetByName<FileTarget>("file")!;
+                    file.FileName = Layout.FromLiteral(workerFile!);
+                    file.KeepFileOpen = false;
+                };
+            }
+        });
+        workerFile = customName is null ? fixture.TodayFile : Path.Combine(fixture.Logging.DirectoryPath, customName);
         var logs = Path.GetDirectoryName(fixture.Logging.DirectoryPath)!;
         var root = Path.GetDirectoryName(logs)!;
         var webFile = Path.Combine(logs, Path.GetFileName(fixture.TodayFile));
@@ -250,7 +266,7 @@ public sealed class OutputDirectoryTests
         using var named = Redirect("Other", webFile);
         named.Services.GetRequiredService<ClcLogging>().Logger.LogInformation("outside selection");
         Assert.AreEqual("web", File.ReadAllText(webFile));
-        using var legacy = Redirect(null, fixture.TodayFile);
+        using var legacy = Redirect(null, workerFile);
         var logger = legacy.Services.GetRequiredService<ClcLogging>().Logger;
         logger.LogInformation("competing");
         Assert.AreEqual(2, capture.Lines().Length);
@@ -258,10 +274,10 @@ public sealed class OutputDirectoryTests
         StringAssert.EndsWith(capture.Lines()[1], " - competing");
         worker.Dispose();
         fixture.Logging.Dispose();
-        StringAssert.EndsWith(File.ReadAllLines(fixture.TodayFile).Single(), " - worker");
+        StringAssert.EndsWith(File.ReadAllLines(workerFile).Single(), " - worker");
         logger.LogInformation("acquired");
         legacy.Dispose();
-        StringAssert.EndsWith(File.ReadAllLines(fixture.TodayFile).Single(), " - acquired");
+        StringAssert.EndsWith(File.ReadAllLines(workerFile).Single(), " - acquired");
         Assert.AreEqual("untouched", File.ReadAllText(expired));
         Assert.AreEqual("web", File.ReadAllText(webFile));
 

@@ -4,7 +4,7 @@ A lightweight .NET 10 setup library around NLog and Microsoft `ILogger<T>`. It r
 
 ## Upgrading from v0.3.0-beta.1
 
-Existing registrations keep their directories and daily filenames. For processes sharing a root, see [Separate web and worker output](#separate-web-and-worker-output). Replace any links or junctions in managed log paths with real directories and files before upgrading. A redirected daily file in a direct child of `Logs` now also requires that child's writer lock.
+Existing registrations keep their directories and daily filenames. For processes sharing a root, see [Separate web and worker output](#separate-web-and-worker-output). Replace any links or junctions in managed log paths with real directories and files before upgrading. A redirected file in a direct child of `Logs` now also requires that child's writer lock.
 
 ## Upgrading to v0.3.0-beta.1
 
@@ -168,7 +168,7 @@ builder.AddClcLogging(options =>
 
 This deliberately sends request events to both destinations. Review provider-specific and more-specific Microsoft filters as well. For SMS Renewal, use the root destination, set `options.LogLevels["Clc"] = LogLevel.Debug` and restrict the conventional rule to `"Clc.*"`. Keep any intended console routing separate. Replace global NLog startup and `UseNLog()` with one registration. SMS Renewal's hostless configuration reader adds a snapshot without registering paths. Migrate to builder initialization after checking configuration precedence, or pass the exact resolved paths explicitly.
 
-For additional files in one host, add application-owned targets through `ConfigureNLog` and use disjoint paths under the resolved root. Each independent target needs its own concurrency, cleanup, fallback and sanitization policy, including during IIS overlap. Use the managed target for output requiring this package's guarantees. Changing its `FileName` retains the selected writer lock and cleanup boundary. With a named destination, paths outside it fall back to stderr. A legacy root callback targeting a daily file in a direct child also takes that child's lock before reset or write, without cleaning the child. Prefer `File.Subdirectory` to avoid taking both locks.
+For additional files in one host, add application-owned targets through `ConfigureNLog` and use disjoint paths under the resolved root. Each independent target needs its own concurrency, cleanup, fallback and sanitization policy, including during IIS overlap. Use the managed target for output requiring this package's guarantees. Changing its `FileName` retains the selected writer lock and cleanup boundary. With a named destination, paths outside it fall back to stderr. A legacy root callback targeting a file in a direct child also takes that child's lock before reset or write, without cleaning the child. Prefer `File.Subdirectory` to avoid taking both locks.
 
 ## Providers and filters
 
