@@ -24,6 +24,7 @@ if (args.Length == 2)
     builder.AddClcLogging(options =>
     {
         options.Layout = new SimpleLayout("${level} | ${logger} | ${message} | ${event-properties:EventId} | ${scopeproperty:CorrelationId}");
+        options.File.Subdirectory = "Worker";
         options.ConfigureNLog = configuration => configuration.AddRuleForAllLevels(additional);
     });
 }
@@ -35,8 +36,9 @@ builder.Services.AddHostedService<Worker>();
 using (var host = builder.Build())
 {
     var logging = host.Services.GetRequiredService<ClcLogging>();
+    var logs = Path.Combine(paths.ApplicationDataDirectory, "Logs");
     if (!ReferenceEquals(paths, builder.GetClcApplicationPaths()) ||
-        logging.DirectoryPath != Path.Combine(paths.ApplicationDataDirectory, "Logs") ||
+        logging.DirectoryPath != (additional is null ? logs : Path.Combine(logs, "Worker")) ||
         logging.ApplicationName != Path.GetFileName(paths.ApplicationDataDirectory)) {
         throw new InvalidOperationException("Worker did not reuse configured application paths.");
     }

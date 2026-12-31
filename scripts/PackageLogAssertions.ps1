@@ -1,6 +1,7 @@
-function Read-PackageLogLines($DataDirectory, [datetime]$StartDate, [datetime]$EndDate) {
+function Read-PackageLogLines($DataDirectory, [datetime]$StartDate, [datetime]$EndDate, [string]$Subdirectory) {
     $application = Split-Path $DataDirectory -Leaf
     $logDirectory = Join-Path $DataDirectory 'Logs'
+    if ($Subdirectory) { $logDirectory = Join-Path $logDirectory $Subdirectory }
     $logs = @(if (Test-Path -LiteralPath $logDirectory -PathType Container) {
         Get-ChildItem -LiteralPath $logDirectory -File -Force | Where-Object { $_.Name -cne '.clc-logging-writer.lock' }
     })
