@@ -49,10 +49,10 @@ Clc.Configuration selects the effective `ApplicationDataDirectory`, including an
 | Effective application root on Windows | Daily file on 23 December 2026 |
 | --- | --- |
 | `C:\ProgramData\clc-my-app` (legacy) | `C:\ProgramData\clc-my-app\Logs\2026-12-23.log` |
-| `C:\ProgramData\clc\clc-api` | `C:\ProgramData\clc\clc-api\Logs\2026-12-23.log` |
-| `C:\ProgramData\clc\sms-renewal-preview` | `C:\ProgramData\clc\sms-renewal-preview\Logs\2026-12-23.log` |
+| `C:\ProgramData\clc-apps\clc-api` | `C:\ProgramData\clc-apps\clc-api\Logs\2026-12-23.log` |
+| `C:\ProgramData\clc-apps\sms-renewal-preview` | `C:\ProgramData\clc-apps\sms-renewal-preview\Logs\2026-12-23.log` |
 
-The nested examples show resolved inputs. The referenced Clc.Configuration 0.1.0-beta.5 resolves ordinary names directly under common application data. Once Configuration releases shared-parent support, select the canonical ID there. Keep the logging call unchanged. No logging dependency update is needed if the resolved paths contract stays the same. Provision the selected root and update collectors at cutover. Preserve old underscore-based roots and historical files separately. Logging never moves or imports them.
+The nested examples show resolved inputs. The referenced Clc.Configuration 0.1.0-beta.5 resolves ordinary names directly under common application data. For managed hosts, reference a Clc.Configuration version that resolves `ClcApplication.Standard(id)` under `clc-apps`. Pass that identity to `AddClcConfiguration` and keep the logging call unchanged. Older deployments retain their existing paths until coordinated cutover. No logging dependency update is needed if the resolved paths contract stays the same. Provision the selected root and update collectors at cutover. Preserve old underscore-based roots and historical files separately. Logging never moves or imports them.
 
 ### Separate web and worker output
 

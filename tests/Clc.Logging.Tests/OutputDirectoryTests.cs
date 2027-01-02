@@ -15,11 +15,12 @@ namespace Clc.Logging.Tests;
 public sealed class OutputDirectoryTests
 {
     [TestMethod]
-    [DataRow("clc-api", "clc-api", null)]
-    [DataRow("sms-renewal", "sms-renewal-preview", "Worker-2")]
-    public void WebUsesTheEffectiveNestedRootAndPreservesApplicationFilters(string defaultName, string id, string? subdirectory)
+    [DataRow("clc", "clc-api", "clc-api", null)]
+    [DataRow("clc-apps", "clc-api", "clc-api", null)]
+    [DataRow("clc-apps", "sms-renewal", "sms-renewal-preview", "Worker-2")]
+    public void WebUsesTheEffectiveNestedRootAndPreservesApplicationFilters(string parent, string defaultName, string id, string? subdirectory)
     {
-        using var fixture = new LoggingFixture(applicationName: Path.Combine("clc", id));
+        using var fixture = new LoggingFixture(applicationName: Path.Combine(parent, id));
         var root = Path.GetDirectoryName(fixture.Logging.DirectoryPath)!;
         var paths = ConfigurationFixture.Paths(root);
         var builder = WebApplication.CreateBuilder();
@@ -82,7 +83,7 @@ public sealed class OutputDirectoryTests
     public void CallerKeepsBootstrapDirectoryOnFailureAndUsesFinalSelectionAfterRetry()
     {
         using var capture = new ErrorCapture();
-        using var fixture = new LoggingFixture(applicationName: Path.Combine("clc", "clc-api-preview"));
+        using var fixture = new LoggingFixture(applicationName: Path.Combine("clc-apps", "clc-api-preview"));
         var logs = fixture.Logging.DirectoryPath;
         var paths = ConfigurationFixture.Paths(Path.GetDirectoryName(logs)!);
         var name = "Bootstrap";

@@ -9,7 +9,7 @@ public sealed class CrossProcessOwnershipTests
     [TestMethod]
     public void WebAndWorkerRollIndependentlyAndHandOffOnlyTheirOwnDestination()
     {
-        using var fixture = new LoggingFixture(applicationName: Path.Combine("clc", "overdrive-weeder"));
+        using var fixture = new LoggingFixture(applicationName: Path.Combine("clc-apps", "overdrive-weeder"));
         var logs = fixture.Logging.DirectoryPath;
         var root = Path.GetDirectoryName(logs)!;
         var workerLogs = Directory.CreateDirectory(Path.Combine(logs, "Worker")).FullName;

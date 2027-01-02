@@ -160,7 +160,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "$kind package consumer failed." }
         Assert-PlaintextPackageLogs $kind $dataDirectory $startDate $endDate
         if ($kind -eq 'Worker') {
-            $customDirectory = Join-Path $run 'clc' 'overdrive-weeder'
+            $customDirectory = Join-Path $run 'clc-apps' 'overdrive-weeder'
             $startDate = [datetime]::Today
             & $baseHost $assembly $customDirectory --custom-layout
             $endDate = [datetime]::Today
