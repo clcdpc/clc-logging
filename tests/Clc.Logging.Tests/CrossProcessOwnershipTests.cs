@@ -9,10 +9,14 @@ public sealed class CrossProcessOwnershipTests
     [TestMethod]
     public void WebAndWorkerRollIndependentlyAndHandOffOnlyTheirOwnDestination()
     {
-        using var fixture = new LoggingFixture(applicationName: Path.Combine("clc", "overdrive-weeder"));
+        using var fixture = new LoggingFixture(applicationName: Path.Combine("clc-apps", "overdrive-weeder"));
         var logs = fixture.Logging.DirectoryPath;
         var root = Path.GetDirectoryName(logs)!;
         var workerLogs = Directory.CreateDirectory(Path.Combine(logs, "Worker")).FullName;
+        var unrelated = Path.Combine(fixture.Root, "CLC");
+        var unrelatedLogs = Directory.CreateDirectory(Path.Combine(unrelated, "overdrive-weeder", "Logs"));
+        var unrelatedFile = Path.Combine(unrelatedLogs.FullName, "2000-01-01.log");
+        File.WriteAllText(unrelatedFile, "unrelated");
         var expiredWeb = Path.Combine(logs, "2000-01-01.log");
         var expiredWorker = Path.Combine(workerLogs, "2000-01-01.log");
         var history = Path.Combine(logs, "overdrive-service-2000-01-01.log");
@@ -48,6 +52,8 @@ public sealed class CrossProcessOwnershipTests
         AssertEvents(["evt-web-blocked"], nextWeb.Exit());
         AssertEvents(["evt-worker-blocked", "evt-worker-still-blocked"], nextWorker.Exit());
         Assert.AreEqual("history", File.ReadAllText(history));
+        CollectionAssert.AreEqual(new[] { unrelatedFile }, Directory.GetFiles(unrelated, "*", SearchOption.AllDirectories));
+        Assert.AreEqual("unrelated", File.ReadAllText(unrelatedFile));
         AssertEvents(["evt-web"], File.ReadAllText(Path.Combine(logs, "2099-06-01.log")));
         AssertEvents(["evt-worker"], File.ReadAllText(Path.Combine(workerLogs, "2099-06-01.log")));
         AssertEvents(["evt-web-roll", "evt-web-new"], File.ReadAllText(Path.Combine(logs, "2099-06-02.log")));

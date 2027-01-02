@@ -144,13 +144,13 @@ public sealed class LoggingTests
 
 internal sealed class LoggingFixture : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "Clc.Logging.Tests", Guid.NewGuid().ToString("N"));
+    public string Root { get; } = Path.Combine(Path.GetTempPath(), "Clc.Logging.Tests", Guid.NewGuid().ToString("N"));
     public ClcLogging Logging { get; }
     public string TodayFile => Path.Combine(Logging.DirectoryPath, DateTime.Today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".log");
 
     public LoggingFixture(Action<ClcLoggingOptions>? configure = null, string applicationName = "test-app")
     {
-        Logging = ClcLogging.CreateForDirectory(Path.Combine(_root, applicationName), configure);
+        Logging = ClcLogging.CreateForDirectory(Path.Combine(Root, applicationName), configure);
     }
 
     public HostApplicationBuilder Builder(Dictionary<string, string?>? values = null)
@@ -187,7 +187,7 @@ internal sealed class LoggingFixture : IDisposable
     public void Dispose()
     {
         Logging.Dispose();
-        if (Directory.Exists(_root)) { Directory.Delete(_root, true); }
+        if (Directory.Exists(Root)) { Directory.Delete(Root, true); }
     }
 }
 
